@@ -70,7 +70,7 @@ if __name__ == "__main__":
             points=[
                 models.PointStruct(
                     id=i,
-                    vector=[random.random() for _ in range(10)],
+                    vector=[random.random() for _ in range(10)], # 生成10个0-1之间的数
                 )
                 for i in range(100)
             ],

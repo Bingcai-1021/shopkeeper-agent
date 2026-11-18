@@ -109,13 +109,14 @@ load_dotenv(project_root / ".env")
 
 # 读取 YAML 配置内容
 context = OmegaConf.load(config_file)
-
+print(context)
+print(type(context))
 # 根据 AppConfig 生成结构化配置 schema
 schema = OmegaConf.structured(AppConfig)
-
+print(schema)
 # 把配置结构和配置值合并，再转换成可以直接按属性访问的对象
-app_config: AppConfig = OmegaConf.to_object(OmegaConf.merge(schema, context))
-
+app_config: AppConfig = OmegaConf.to_object(OmegaConf.merge(schema, context)) # to_object转化为python对象
+print(app_config)
 if __name__ == "__main__":
     # 简单测试：验证配置是否能正常读取
     print(app_config.es.host)

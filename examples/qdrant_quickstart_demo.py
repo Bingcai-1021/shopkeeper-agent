@@ -13,6 +13,16 @@ COLLECTION_NAME = "quickstart_demo"
 VECTOR_SIZE = 4
 
 
+"""
+使用异步函数:
+普通同步代码通常会阻塞当前线程，等数据库返回。
+
+异步代码则可以在等待响应时，让事件循环执行其他任务。
+
+使用异步编程，不是为了让创建集合、插入向量、查询向量三个操作同时执行，
+而是为了在等待 Qdrant 数据库响应时，不阻塞整个 Python 事件循环。
+"""
+
 async def recreate_collection(client):
     """删除旧集合并重新创建，确保示例可以重复运行"""
     if await client.collection_exists(COLLECTION_NAME):
