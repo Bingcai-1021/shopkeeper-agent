@@ -32,12 +32,12 @@ def inject_request_id(record):
 logger.remove()
 
 # 生成带 request_id 注入能力的 logger，后续业务代码统一使用这个实例
-logger = logger.patch(inject_request_id)
+logger = logger.patch(inject_request_id)  # 注册一个函数，让 Loguru 在处理每条日志记录时调用该函数，对日志记录进行修改。
 
 # 根据配置决定是否输出控制台日志，适合本地开发和容器标准输出采集
 if app_config.logging.console.enable:
     logger.add(
-        sink=sys.stdout,
+        sink=sys.stdout, # 把日志输出到标准输出，也就是控制台
         level=app_config.logging.console.level,
         format=log_format,
     )

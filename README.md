@@ -210,7 +210,7 @@ docker compose -f docker/docker-compose.yaml up -d
 
 | 服务          | 端口   |
 | ------------- | ------ |
-| MySQL         | `3306` |
+| MySQL         | `3307` |
 | Elasticsearch | `9200` |
 | Kibana        | `5601` |
 | Qdrant        | `6333` |

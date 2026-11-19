@@ -3,22 +3,22 @@ logging:
     enable: true
     level: INFO
     path: logs
-    rotation: "10 MB"
-    retention: "7 days"
+    rotation: "10 MB" # 表示日志文件写到大约 10MB 时，自动切分成新文件
+    retention: "7 days" # 表示只保留最近 7 天的日志
   console:
     enable: true
     level: INFO
 
 db_meta:
   host: localhost
-  port: 3306
+  port: 3307
   user: didilili
   password: dili123
   database: meta
 
 db_dw:
   host: localhost
-  port: 3306
+  port: 3307
   user: didilili
   password: dili123
   database: dw
