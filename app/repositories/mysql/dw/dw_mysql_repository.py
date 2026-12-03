@@ -45,7 +45,7 @@ class DWMySQLRepository:
 
     async def validate(self, sql: str):
         """用 EXPLAIN 让数据库提前解析 SQL，发现语法 表名 字段名等错误"""
-        sql = f"explain {sql}"
+        sql = f"explain {sql}" # 数据库在分析过程中，会进行语法解析、表和字段解析以及查询优化，因此也能发现很多 SQL 错误。
         await self.session.execute(text(sql))
 
     async def run(self, sql: str) -> list[dict]:

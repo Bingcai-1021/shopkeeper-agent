@@ -61,7 +61,7 @@ class MetaMySQLRepository:
 
         column_info: ColumnInfoMySQL | None = await self.session.get(
             ColumnInfoMySQL, id
-        )
+        ) # ColumnInfoMySQL：ORM 模型类，告诉 SQLAlchemy 要查询哪张表。
         if column_info:
             return ColumnInfoMapper.to_entity(column_info)
         else:
@@ -78,7 +78,8 @@ class MetaMySQLRepository:
 
     async def get_key_columns_by_table_id(self, table_id: str) -> list[ColumnInfo]:
         """查询指定表的主外键字段，避免 Join 关键字段被向量召回漏掉"""
-
+        # 这个函数负责从 MySQL 中额外补充指定表的主外键字段。
+        
         # 主外键字段用于后续生成 join 条件，不能完全依赖向量召回命中
         # 这里走 ORM 查询而不是裸 SQL：column_info 的 examples / alias 是 JSON 列，
         # 只有带上 ORM 列类型信息，SQLAlchemy 才会把 JSON 字符串反序列化成 list，

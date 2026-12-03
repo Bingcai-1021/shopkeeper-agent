@@ -36,11 +36,11 @@ async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext
         # 用 LLM 把用户问法扩展成“字段语义”列表，例如“销售总额”可扩展出“销售金额”
         prompt = PromptTemplate(
             template=load_prompt("extend_keywords_for_column_recall"),
-            input_variables=["query"],
+            input_variables=["query"], # 声明这个模板需要一个叫query的输入
         )
         # 提示词要求模型只输出 JSON 数组，解析后 result 就是 list[str]
         output_parser = JsonOutputParser()
-        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON
+        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON（解析为Python对象）
         chain = prompt | llm | output_parser
 
         result = await chain.ainvoke({"query": query})

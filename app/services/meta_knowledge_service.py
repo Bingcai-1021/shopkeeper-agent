@@ -100,6 +100,7 @@ class MetaKnowledgeService:
 
     async def _save_column_info_to_qdrant(self, column_infos: list[ColumnInfo]):
         """把字段元数据继续推进成可语义检索的 Qdrant 向量点"""
+        """分别将字段名、描述、字段别名转成向量"""
         await self.column_qdrant_repository.ensure_collection()
 
         points: list[dict] = []
@@ -168,7 +169,7 @@ class MetaKnowledgeService:
                     await self.dw_mysql_repository.get_column_values(
                         column_info.table_id, column_info.name, 100000
                     )
-                )
+                ) # limit应该是100000，不再是做示例了，而且要获得这个全部的字段取值，从而使用Elasticserach
                 current_values_infos = [
                     ValueInfo(
                         id=f"{column_info.id}.{current_column_value}",
@@ -261,6 +262,8 @@ class MetaKnowledgeService:
 
     async def build(self, config_path: Path):
         """读取配置并依次构建 Meta MySQL Qdrant 和 ES 中的元数据索引"""
+
+        """把YAML转成Python配置对象"""
         context = OmegaConf.load(config_path)
         schema = OmegaConf.structured(MetaConfig)
         meta_config: MetaConfig = OmegaConf.to_object(OmegaConf.merge(schema, context))

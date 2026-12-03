@@ -45,7 +45,8 @@ async def filter_table(state: DataAgentState, runtime: Runtime[DataAgentContext]
                     table_infos, allow_unicode=True, sort_keys=False
                 ),
             }
-        )
+        ) # 只留下来了要保留的表和字段
+        
         # 模型只负责选择，程序根据选择结果从原始 TableInfoState 中裁剪，避免模型重写复杂结构出错
         filtered_table_infos: list[TableInfoState] = []
         for table_info in table_infos:

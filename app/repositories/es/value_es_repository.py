@@ -72,4 +72,4 @@ class ValueESRepository:
             min_score=score_threshold,
         )
         # ES 文档 _source 中保存的是 ValueInfo 的字段结构，业务层继续使用实体对象
-        return [ValueInfo(**hit["_source"]) for hit in resp["hits"]["hits"]]
+        return [ValueInfo(**hit["_source"]) for hit in resp["hits"]["hits"]] # 将输出对象保存为ValueInfo的字段结构
