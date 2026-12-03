@@ -165,12 +165,50 @@ tables:
 
 metrics:
   - name: GMV
-    description: 全称Gross Merchandise Value，表示所有订单的成交金额总和。
-    relevant_columns:
-      - fact_order.order_amount
-    alias: [成交总额, 订单总额]
+    description: 在指定订单日期和筛选范围内，对订单金额求和。
+    alias: [成交总额, 订单总额, 销售额, 销售总额]
+    semantics:
+      source_table: fact_order
+      grain: order
+      aggregation:
+        op: sum
+        column: fact_order.order_amount
+      time_column: fact_order.date_id
+      allowed_dimensions: [region, category, month]
+      default_filters: []
+  - name: ORDER_COUNT
+    description: 在指定订单日期和筛选范围内，按订单编号统计订单笔数，每个订单编号对应一笔订单。
+    alias: [订单数, 订单量, 下单笔数]
+    semantics:
+      source_table: fact_order
+      grain: order
+      aggregation:
+        op: count
+        column: fact_order.order_id
+      time_column: fact_order.date_id
+      allowed_dimensions: [region, category, month]
+      default_filters: []
+  - name: UNITS_SOLD
+    description: 在指定订单日期和筛选范围内，对订单中的商品购买件数求和。
+    alias: [销量, 销售件数, 购买件数]
+    semantics:
+      source_table: fact_order
+      grain: order
+      aggregation:
+        op: sum
+        column: fact_order.order_quantity
+      time_column: fact_order.date_id
+      allowed_dimensions: [region, category, month]
+      default_filters: []
   - name: AOV
-    description: 全称Average Order Value，表示所有订单的成交金额平均值。
-    relevant_columns:
-      - fact_order.order_quantity
-    alias: [平均单价, 平均订单金额]
+    description: 在指定订单日期和筛选范围内，计算有金额记录的订单的平均金额。金额为零的订单计入平均值。
+    alias: [客单价, 平均订单金额, 订单均价]
+    semantics:
+      source_table: fact_order
+      grain: order
+      aggregation:
+        op: avg
+        column: fact_order.order_amount
+      time_column: fact_order.date_id
+      allowed_dimensions: [region, category, month]
+      default_filters: []

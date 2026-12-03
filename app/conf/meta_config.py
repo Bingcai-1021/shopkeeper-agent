@@ -6,7 +6,7 @@
 再把内容转换成这里定义的 dataclass 对象，后续服务层就可以按统一结构完成元数据同步
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 
@@ -38,16 +38,34 @@ class TableConfig:
 
 
 @dataclass
+class MetricAggregationConfig:
+    """指标的聚合操作和参与计算的字段"""
+
+    op: str
+    column: str
+
+
+@dataclass
+class MetricSemanticsConfig:
+    """指标的计算口径和适用范围"""
+
+    source_table: str
+    grain: str
+    aggregation: MetricAggregationConfig
+    time_column: str
+    allowed_dimensions: list[str]
+    default_filters: list[str]
+
+
+@dataclass
 class MetricConfig:
-    """
-    单个指标的同步配置
-    用来描述指标和底层字段之间的关联关系
-    """
+    """单个指标的同步配置"""
 
     name: str
     description: str
-    relevant_columns: list[str]
     alias: list[str]
+    relevant_columns: list[str] = field(default_factory=list)
+    semantics: Optional[MetricSemanticsConfig] = None
 
 
 @dataclass

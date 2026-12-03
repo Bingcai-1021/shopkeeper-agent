@@ -190,16 +190,21 @@ class MetaKnowledgeService:
         column_metrics: list[ColumnMetric] = []
 
         for metric in meta_config.metrics:
+            relevant_columns = (
+                [metric.semantics.aggregation.column]
+                if metric.semantics is not None
+                else metric.relevant_columns
+            )
             # MetricInfo 表达指标本身，当前直接用指标名作为稳定业务 id
             metric_info = MetricInfo(
                 id=metric.name,
                 name=metric.name,
                 description=metric.description,
-                relevant_columns=metric.relevant_columns,
+                relevant_columns=relevant_columns,
                 alias=metric.alias,
             )
             metric_infos.append(metric_info)
-            for column in metric.relevant_columns:
+            for column in relevant_columns:
                 # ColumnMetric 单独表达“某个指标依赖某个字段”这层关系
                 column_metric = ColumnMetric(column_id=column, metric_id=metric.name)
                 column_metrics.append(column_metric)
