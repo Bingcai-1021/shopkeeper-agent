@@ -8,7 +8,10 @@ Repository 自身只关心“如何写入”，而“哪些写操作要放在同
 问数链路运行时也会从这里读取元数据，用来把召回到的 id 补齐成完整实体
 """
 
-from sqlalchemy import select
+from dataclasses import asdict
+
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.entities.column_info import ColumnInfo
@@ -16,6 +19,8 @@ from app.entities.column_metric import ColumnMetric
 from app.entities.metric_info import MetricInfo
 from app.entities.table_info import TableInfo
 from app.models.column_info import ColumnInfoMySQL
+from app.models.column_metric import ColumnMetricMySQL
+from app.models.metric_info import MetricInfoMySQL
 from app.models.table_info import TableInfoMySQL
 from app.repositories.mysql.meta.mappers.column_info_mapper import ColumnInfoMapper
 from app.repositories.mysql.meta.mappers.column_metric_mapper import ColumnMetricMapper
@@ -55,6 +60,27 @@ class MetaMySQLRepository:
                 for column_metric in column_metrics
             ]
         )
+
+    async def upsert_metrics(
+        self, metric_infos: list[MetricInfo], column_metrics: list[ColumnMetric]
+    ):
+        """更新指定指标，并替换它们的字段依赖关系"""
+        records = [asdict(metric) for metric in sorted(metric_infos, key=lambda m: m.id)]
+        statement = insert(MetricInfoMySQL).values(records)
+        await self.session.execute(
+            statement.on_duplicate_key_update(
+                name=statement.inserted.name,
+                description=statement.inserted.description,
+                relevant_columns=statement.inserted.relevant_columns,
+                alias=statement.inserted.alias,
+            )
+        )
+        metric_ids = [metric.id for metric in metric_infos]
+        await self.session.execute(
+            delete(ColumnMetricMySQL).where(ColumnMetricMySQL.metric_id.in_(metric_ids))
+        )
+        self.save_column_metrics(column_metrics)
+        await self.session.flush()
 
     async def get_column_info_by_id(self, id: str) -> ColumnInfo | None:
         """按字段 id 查询字段元数据，供召回信息合并阶段补齐字段上下文"""

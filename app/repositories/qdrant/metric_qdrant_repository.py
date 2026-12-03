@@ -8,7 +8,16 @@
 """
 
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    HasIdCondition,
+    MatchAny,
+    PointStruct,
+    VectorParams,
+)
 
 from app.conf.app_config import app_config
 from app.entities.metric_info import MetricInfo
@@ -40,16 +49,34 @@ class MetricQdrantRepository:
         embeddings: list[list[float]],
         payloads: list[dict],
         batch_size: int = 10,
+        *,
+        replace_existing: bool = False,
     ):
         """分批 upsert 指标向量点，避免一次提交过多 point"""
         # ids embeddings payloads 三个列表按相同下标组成一条完整的 Qdrant point
         points: list[PointStruct] = [
             PointStruct(id=id, vector=embedding, payload=payload)
-            for id, embedding, payload in zip(ids, embeddings, payloads)
+            for id, embedding, payload in zip(ids, embeddings, payloads, strict=True)
         ]
         for i in range(0, len(points), batch_size):
             await self.client.upsert(
-                collection_name=self.collection_name, points=points[i : i + batch_size]
+                collection_name=self.collection_name,
+                points=points[i : i + batch_size],
+                wait=True,
+            )
+        if replace_existing and points:
+            metric_ids = sorted({payload["id"] for payload in payloads})
+            await self.client.delete(
+                collection_name=self.collection_name,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[
+                            FieldCondition(key="id", match=MatchAny(any=metric_ids))
+                        ],
+                        must_not=[HasIdCondition(has_id=ids)],
+                    )
+                ),
+                wait=True,
             )
 
     async def search(

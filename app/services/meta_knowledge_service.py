@@ -8,6 +8,7 @@
 以及指标入库和指标向量索引构建逻辑
 """
 
+import json
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 from langchain_huggingface import HuggingFaceEndpointEmbeddings
 from omegaconf import OmegaConf
 
-from app.conf.meta_config import MetaConfig
+from app.conf.meta_config import MetaConfig, MetricConfig
 from app.core.log import logger
 from app.entities.column_info import ColumnInfo
 from app.entities.column_metric import ColumnMetric
@@ -182,14 +183,11 @@ class MetaKnowledgeService:
 
         await self.value_es_repository.index(value_infos)
 
-    async def _save_metrics_to_meta_db(
-        self, meta_config: MetaConfig
-    ) -> list[MetricInfo]:
-        """把配置里的指标信息和字段依赖关系写入 Meta MySQL"""
+    def _build_metric_infos(self, metrics: list[MetricConfig]) -> list[MetricInfo]:
+        """从指标配置生成可持久化和召回的指标信息"""
         metric_infos: list[MetricInfo] = []
-        column_metrics: list[ColumnMetric] = []
 
-        for metric in meta_config.metrics:
+        for metric in metrics:
             relevant_columns = (
                 [metric.semantics.aggregation.column]
                 if metric.semantics is not None
@@ -204,47 +202,24 @@ class MetaKnowledgeService:
                 alias=metric.alias,
             )
             metric_infos.append(metric_info)
-            for column in relevant_columns:
-                # ColumnMetric 单独表达“某个指标依赖某个字段”这层关系
-                column_metric = ColumnMetric(column_id=column, metric_id=metric.name)
-                column_metrics.append(column_metric)
-
-        # 指标本身和字段关系要放在同一笔事务里，避免只写入其中一部分
-        async with self.meta_mysql_repository.session.begin():
-            self.meta_mysql_repository.save_metric_infos(metric_infos)
-            self.meta_mysql_repository.save_column_metrics(column_metrics)
 
         return metric_infos
 
-    async def _save_metrics_to_qdrant(self, metric_infos: list[MetricInfo]):
-        """把指标元数据继续推进成可语义检索的 Qdrant 向量点"""
-        await self.metric_qdrant_repository.ensure_collection()
-
+    async def _embed_metrics(
+        self, metric_infos: list[MetricInfo]
+    ) -> tuple[list[str], list[list[float]], list[dict]]:
+        """为指标名称、描述和别名生成带稳定 ID 的向量点"""
         points: list[dict] = []
         for metric_info in metric_infos:
-            # 和字段一样，一个指标也会拆成名字 描述 别名这几类语义入口
-            points.append(
-                {
-                    "id": uuid.uuid4(),
-                    "embedding_text": metric_info.name,
-                    "payload": asdict(metric_info),
-                }
-            )
-
-            points.append(
-                {
-                    "id": uuid.uuid4(),
-                    "embedding_text": metric_info.description,
-                    "payload": asdict(metric_info),
-                }
-            )
-
-            for alia in metric_info.alias:
+            payload = asdict(metric_info)
+            texts = (metric_info.name, metric_info.description, *metric_info.alias)
+            for embedding_text in dict.fromkeys(texts):
+                point_key = json.dumps((metric_info.id, embedding_text))
                 points.append(
                     {
-                        "id": uuid.uuid4(),
-                        "embedding_text": alia,
-                        "payload": asdict(metric_info),
+                        "id": str(uuid.uuid5(uuid.NAMESPACE_OID, point_key)),
+                        "embedding_text": embedding_text,
+                        "payload": payload,
                     }
                 )
 
@@ -263,9 +238,40 @@ class MetaKnowledgeService:
         ids = [point["id"] for point in points]
         payloads = [point["payload"] for point in points]
 
-        await self.metric_qdrant_repository.upsert(ids, embeddings, payloads)
+        return ids, embeddings, payloads
 
-    async def build(self, config_path: Path):
+    async def _save_metrics(
+        self, metrics: list[MetricConfig], *, replace_existing: bool
+    ):
+        metric_infos = self._build_metric_infos(metrics)
+        column_metrics = [
+            ColumnMetric(column_id=column_id, metric_id=metric.id)
+            for metric in metric_infos
+            for column_id in dict.fromkeys(metric.relevant_columns)
+        ]
+        if replace_existing:
+            points = await self._embed_metrics(metric_infos)
+            await self.metric_qdrant_repository.ensure_collection()
+            async with self.meta_mysql_repository.session.begin():
+                await self.meta_mysql_repository.upsert_metrics(
+                    metric_infos, column_metrics
+                )
+                await self.metric_qdrant_repository.upsert(
+                    *points, batch_size=len(points[0]), replace_existing=True
+                )
+            logger.info(f"已同步指标元数据和向量索引：{len(metric_infos)} 项")
+            return
+
+        async with self.meta_mysql_repository.session.begin():
+            self.meta_mysql_repository.save_metric_infos(metric_infos)
+            self.meta_mysql_repository.save_column_metrics(column_metrics)
+        logger.info("保存指标信息到数据库成功")
+        await self.metric_qdrant_repository.ensure_collection()
+        points = await self._embed_metrics(metric_infos)
+        await self.metric_qdrant_repository.upsert(*points)
+        logger.info("为指标信息建立向量索引成功")
+
+    async def build(self, config_path: Path, *, metrics_only: bool = False):
         """读取配置并依次构建 Meta MySQL Qdrant 和 ES 中的元数据索引"""
 
         """把YAML转成Python配置对象"""
@@ -273,8 +279,15 @@ class MetaKnowledgeService:
         schema = OmegaConf.structured(MetaConfig)
         meta_config: MetaConfig = OmegaConf.to_object(OmegaConf.merge(schema, context))
 
+        if metrics_only:
+            if not meta_config.metrics:
+                raise ValueError("配置中没有可同步的指标")
+            names = {metric.name.casefold() for metric in meta_config.metrics}
+            if len(names) != len(meta_config.metrics):
+                raise ValueError("指标配置包含重复名称")
+
         # 根据配置文件判断后续要进入哪条构建链路
-        if meta_config.tables:
+        if meta_config.tables and not metrics_only:
             # 将表信息和字段信息保存到 Meta MySQL
             column_infos = await self._save_tables_to_meta_db(meta_config)
             logger.info("保存表信息和字段信息到 Meta MySQL")
@@ -287,10 +300,4 @@ class MetaKnowledgeService:
 
         # 根据配置文件同步指定的指标信息
         if meta_config.metrics:
-            # 将指标信息和字段依赖关系保存到 Meta MySQL
-            metric_infos = await self._save_metrics_to_meta_db(meta_config)
-            logger.info("保存指标信息到数据库成功")
-
-            # 对指标信息建立向量索引
-            await self._save_metrics_to_qdrant(metric_infos)
-            logger.info("为指标信息建立向量索引成功")
+            await self._save_metrics(meta_config.metrics, replace_existing=metrics_only)
