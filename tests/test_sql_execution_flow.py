@@ -1,0 +1,96 @@
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from langchain_core.runnables import RunnableLambda
+from langgraph.checkpoint.memory import InMemorySaver
+from sqlalchemy.exc import OperationalError, ProgrammingError
+
+with redirect_stdout(StringIO()):
+    from app.agent.graph import graph_builder
+
+
+class RecordingWarehouse:
+    def __init__(self, validation_errors):
+        self.validation_errors = validation_errors
+        self.calls = []
+
+    async def validate(self, sql):
+        self.calls.append(("validate", sql))
+        if sql in self.validation_errors:
+            raise self.validation_errors[sql]
+
+    async def run(self, sql):
+        self.calls.append(("execute", sql))
+        return [{"value": 1}]
+
+
+class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
+    original_sql = "SELECT missing_column FROM fact_order"
+    repaired_sql = "SELECT 1"
+
+    def setUp(self):
+        self.graph = graph_builder.compile(checkpointer=InMemorySaver())
+
+    async def run_from_generated_sql(self, warehouse, sql):
+        config = await self.graph.aupdate_state(
+            {"configurable": {"thread_id": "sql-flow"}},
+            {
+                "query": "查询订单数",
+                "sql": sql,
+                "table_infos": [],
+                "metric_infos": [],
+                "date_info": {"date": "2025-03-15"},
+                "db_info": {"dialect": "mysql", "version": "8.0"},
+            },
+            as_node="generate_sql",
+        )
+        with patch(
+            "app.agent.nodes.correct_sql.llm",
+            RunnableLambda(lambda _: self.repaired_sql),
+        ):
+            await self.graph.ainvoke(
+                None, config, context={"dw_mysql_repository": warehouse}
+            )
+
+    async def test_valid_first_sql_is_executed(self):
+        warehouse = RecordingWarehouse({})
+        await self.run_from_generated_sql(warehouse, self.repaired_sql)
+        self.assertEqual(
+            warehouse.calls,
+            [("validate", self.repaired_sql), ("execute", self.repaired_sql)],
+        )
+
+    async def test_repaired_sql_is_checked_before_execution(self):
+        warehouse = RecordingWarehouse(
+            {self.original_sql: ProgrammingError(None, None, Exception(1054, "Unknown column"))}
+        )
+        await self.run_from_generated_sql(warehouse, self.original_sql)
+        self.assertEqual(
+            warehouse.calls,
+            [
+                ("validate", self.original_sql),
+                ("validate", self.repaired_sql),
+                ("execute", self.repaired_sql),
+            ],
+        )
+
+    async def test_second_validation_failure_stops_execution(self):
+        error = ProgrammingError(None, None, Exception(1064, "SQL syntax error"))
+        warehouse = RecordingWarehouse(
+            {self.original_sql: error, self.repaired_sql: error}
+        )
+        with self.assertRaises(ProgrammingError):
+            await self.run_from_generated_sql(warehouse, self.original_sql)
+        self.assertEqual(
+            warehouse.calls,
+            [("validate", self.original_sql), ("validate", self.repaired_sql)],
+        )
+
+    async def test_connection_failure_stops_without_repair(self):
+        error = OperationalError(None, None, Exception(2006, "Connection lost"))
+        warehouse = RecordingWarehouse({self.original_sql: error})
+        with self.assertRaises(OperationalError):
+            await self.run_from_generated_sql(warehouse, self.original_sql)
+        self.assertEqual(warehouse.calls, [("validate", self.original_sql)])

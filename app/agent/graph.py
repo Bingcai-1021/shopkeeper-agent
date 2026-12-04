@@ -85,7 +85,7 @@ graph_builder.add_conditional_edges(
     path=lambda state: "run_sql" if state["error"] is None else "correct_sql",
     path_map={"run_sql": "run_sql", "correct_sql": "correct_sql"},
 )
-graph_builder.add_edge("correct_sql", "run_sql")
+graph_builder.add_edge("correct_sql", "validate_sql")
 graph_builder.add_edge("run_sql", END)
 
 # 编译后的 graph 是对外使用的 Agent 执行入口
