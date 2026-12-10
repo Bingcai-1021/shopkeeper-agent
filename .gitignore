@@ -60,3 +60,6 @@ Thumbs.db
 
 # Local TEI embedding model files (large)
 docker/embedding/
+
+# Official Olist dataset archive and extracted files
+/data/olist/

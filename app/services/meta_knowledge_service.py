@@ -11,6 +11,8 @@
 import json
 import uuid
 from dataclasses import asdict
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from langchain_huggingface import HuggingFaceEndpointEmbeddings
@@ -44,7 +46,7 @@ class MetaKnowledgeService:
     ):
         # meta repository 负责结构化元数据的落库
         self.meta_mysql_repository: MetaMySQLRepository = meta_mysql_repository
-        # dw repository 负责到教学数仓中读取真实表结构和示例值
+        # dw repository 负责到数仓中读取真实表结构和示例值
         self.dw_mysql_repository: DWMySQLRepository = dw_mysql_repository
         # 字段向量集合的创建和写入统一交给 Qdrant Repository
         self.column_qdrant_repository: ColumnQdrantRepository = column_qdrant_repository
@@ -86,7 +88,12 @@ class MetaKnowledgeService:
                     name=column.name,
                     type=column_types[column.name],
                     role=column.role,
-                    examples=column_values,
+                    examples=[
+                        value.isoformat() if isinstance(value, date)
+                        else str(value) if isinstance(value, Decimal)
+                        else value
+                        for value in column_values if value is not None
+                    ],
                     description=column.description,
                     alias=column.alias,
                     table_id=table.name,
@@ -94,8 +101,7 @@ class MetaKnowledgeService:
                 column_infos.append(column_info)
 
         async with self.meta_mysql_repository.session.begin():
-            self.meta_mysql_repository.save_table_infos(table_infos)
-            self.meta_mysql_repository.save_column_infos(column_infos)
+            await self.meta_mysql_repository.upsert_schema(table_infos, column_infos)
 
         return column_infos
 
@@ -106,29 +112,15 @@ class MetaKnowledgeService:
 
         points: list[dict] = []
         for column_info in column_infos:
-            # 一个字段不会只生成一个向量点，而是把名字 描述 别名都拆开建立语义入口
-            points.append(
-                {
-                    "id": uuid.uuid4(),
-                    "embedding_text": column_info.name,
-                    "payload": asdict(column_info),
-                }
-            )
-
-            points.append(
-                {
-                    "id": uuid.uuid4(),
-                    "embedding_text": column_info.description,
-                    "payload": asdict(column_info),
-                }
-            )
-
-            for alia in column_info.alias:
+            payload = asdict(column_info)
+            texts = (column_info.name, column_info.description, *column_info.alias)
+            for embedding_text in dict.fromkeys(texts):
+                point_key = json.dumps((column_info.id, embedding_text))
                 points.append(
                     {
-                        "id": uuid.uuid4(),
-                        "embedding_text": alia,
-                        "payload": asdict(column_info),
+                        "id": uuid.uuid5(uuid.NAMESPACE_OID, point_key),
+                        "embedding_text": embedding_text,
+                        "payload": payload,
                     }
                 )
 
@@ -178,6 +170,7 @@ class MetaKnowledgeService:
                         column_id=column_info.id,
                     )
                     for current_column_value in current_column_values
+                    if current_column_value is not None
                 ]
                 value_infos.extend(current_values_infos)
 
@@ -240,36 +233,19 @@ class MetaKnowledgeService:
 
         return ids, embeddings, payloads
 
-    async def _save_metrics(
-        self, metrics: list[MetricConfig], *, replace_existing: bool
-    ):
+    async def _save_metrics(self, metrics: list[MetricConfig]):
         metric_infos = self._build_metric_infos(metrics)
         column_metrics = [
             ColumnMetric(column_id=column_id, metric_id=metric.id)
             for metric in metric_infos
             for column_id in dict.fromkeys(metric.relevant_columns)
         ]
-        if replace_existing:
-            points = await self._embed_metrics(metric_infos)
-            await self.metric_qdrant_repository.ensure_collection()
-            async with self.meta_mysql_repository.session.begin():
-                await self.meta_mysql_repository.upsert_metrics(
-                    metric_infos, column_metrics
-                )
-                await self.metric_qdrant_repository.upsert(
-                    *points, batch_size=len(points[0]), replace_existing=True
-                )
-            logger.info(f"已同步指标元数据和向量索引：{len(metric_infos)} 项")
-            return
-
-        async with self.meta_mysql_repository.session.begin():
-            self.meta_mysql_repository.save_metric_infos(metric_infos)
-            self.meta_mysql_repository.save_column_metrics(column_metrics)
-        logger.info("保存指标信息到数据库成功")
-        await self.metric_qdrant_repository.ensure_collection()
         points = await self._embed_metrics(metric_infos)
-        await self.metric_qdrant_repository.upsert(*points)
-        logger.info("为指标信息建立向量索引成功")
+        await self.metric_qdrant_repository.ensure_collection()
+        async with self.meta_mysql_repository.session.begin():
+            await self.meta_mysql_repository.upsert_metrics(metric_infos, column_metrics)
+            await self.metric_qdrant_repository.upsert(*points, replace_existing=True)
+        logger.info(f"已同步指标元数据和向量索引：{len(metric_infos)} 项")
 
     async def build(self, config_path: Path, *, metrics_only: bool = False):
         """读取配置并依次构建 Meta MySQL Qdrant 和 ES 中的元数据索引"""
@@ -300,4 +276,4 @@ class MetaKnowledgeService:
 
         # 根据配置文件同步指定的指标信息
         if meta_config.metrics:
-            await self._save_metrics(meta_config.metrics, replace_existing=metrics_only)
+            await self._save_metrics(meta_config.metrics)

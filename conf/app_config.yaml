@@ -10,23 +10,25 @@ logging:
     level: INFO
 
 db_meta:
-  host: localhost
+  host: 127.0.0.1
   port: 3307
-  user: didilili
-  password: dili123
-  database: meta
+  user: baicai1021
+  password: ${oc.env:SHOPKEEPER_MYSQL_PASSWORD}
+  database: meta_olist
 
 db_dw:
-  host: localhost
+  host: 127.0.0.1
   port: 3307
-  user: didilili
-  password: dili123
-  database: dw
+  user: baicai1021
+  password: ${oc.env:SHOPKEEPER_MYSQL_PASSWORD}
+  database: dw_olist
 
 qdrant:
   host: localhost
   port: 6333
   embedding_size: 1024
+  column_collection: olist_column_info_collection
+  metric_collection: olist_metric_info_collection
 
 embedding:
   host: localhost
@@ -36,7 +38,7 @@ embedding:
 es:
   host: localhost
   port: 9200
-  index_name: data_agent
+  index_name: olist_value_index
 
 llm:
   model_name: deepseek-flash

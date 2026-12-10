@@ -20,10 +20,10 @@ import { cn, summarizeResult } from "./lib/format";
 import type { AgentEvent, ChatMessage, StepState } from "./types/agent";
 
 const examples = [
-  "统计 2025 年第一季度各大区的 GMV，并按 GMV 从高到低排序",
-  "统计 2025 年 3 月各商品品类的销量和销售额",
-  "查询华东地区 2025 年第一季度销售额最高的前 5 个商品",
-  "按会员等级统计 2025 年第一季度的订单数和销售额",
+  "2018 年上半年，巴西圣保罗州已送达订单的商品销售额最高的五个品类是什么？",
+  "2018 年上半年，各州已送达订单的送达超期率是多少？只看至少 100 笔可比较订单的州",
+  "2017 年首次下单并送达的买家，有多少在首次下单后的 90 天内复购？",
+  "统计 2018 年上半年已送达订单的商品销售额、运费和实付金额",
 ];
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "Vite /api proxy";

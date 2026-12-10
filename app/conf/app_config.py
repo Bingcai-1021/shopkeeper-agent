@@ -58,6 +58,8 @@ class QdrantConfig:
     host: str
     port: int
     embedding_size: int
+    column_collection: str
+    metric_collection: str
 
 
 @dataclass
@@ -107,16 +109,14 @@ config_file = project_root / "conf" / "app_config.yaml"
 # 先读取本地 .env，让 YAML 中的 ${oc.env:...} 可以解析到敏感配置
 load_dotenv(project_root / ".env")
 
-# 读取 YAML 配置内容
-context = OmegaConf.load(config_file)
-# print(context)
-# print(type(context))
-# 根据 AppConfig 生成结构化配置 schema
-schema = OmegaConf.structured(AppConfig)
-# print(schema)
-# 把配置结构和配置值合并，再转换成可以直接按属性访问的对象
-app_config: AppConfig = OmegaConf.to_object(OmegaConf.merge(schema, context)) # to_object转化为python对象
-print(app_config)
+
+def load_app_config() -> AppConfig:
+    context = OmegaConf.load(config_file)
+    schema = OmegaConf.structured(AppConfig)
+    return OmegaConf.to_object(OmegaConf.merge(schema, context))
+
+
+app_config = load_app_config()
 if __name__ == "__main__":
     # 简单测试：验证配置是否能正常读取
     print(app_config.es.host)

@@ -95,7 +95,7 @@
 
 | 主线             | 做什么                                                                   | 涉及模块                                     |
 | ---------------- | ------------------------------------------------------------------------ | -------------------------------------------- |
-| 元数据知识库构建 | 抽取教学数仓中的表、字段、指标和字段取值，写入结构化库、向量库和全文索引 | `MySQL` / `Qdrant` / `Elasticsearch` / `TEI` |
+| 元数据知识库构建 | 抽取 Olist 数仓中的表、字段、指标和字段取值，写入结构化库、向量库和全文索引 | `MySQL` / `Qdrant` / `Elasticsearch` / `TEI` |
 | 自然语言问数     | 基于用户问题完成召回、上下文整理、SQL 生成校验执行，并把过程流式返回前端 | `LangGraph` / `FastAPI` / `SSE` / `React`    |
 
 ![电商问数查询结果页：LangGraph 执行流程、SQL 校验执行和查询结果表格](docs/images/shopkeeper-agent-query-result.jpg)
@@ -104,7 +104,7 @@
 
 | 模块       | 技术                              | 作用                                           |
 | ---------- | --------------------------------- | ---------------------------------------------- |
-| 教学数仓   | `MySQL`                           | 模拟事实表、维度表和分析型查询环境             |
+| Olist 数仓 | `MySQL`                           | 存储订单、商品、支付和履约数据                |
 | 元数据库   | `MySQL` / `SQLAlchemy`            | 保存表、字段、指标、字段指标关系等结构化元数据 |
 | 向量检索   | `Qdrant`                          | 保存字段和指标向量，支持语义召回               |
 | 全文检索   | `Elasticsearch`                   | 保存字段真实取值，支持关键词和值域检索         |
@@ -133,7 +133,7 @@ shopkeeper-agent/
 │   ├── repositories/     # MySQL、Qdrant、Elasticsearch 数据访问层
 │   ├── scripts/          # 元数据知识库构建脚本
 │   └── services/         # 元数据构建服务和问数查询服务
-├── conf/                 # app_config.yaml、meta_config.yaml
+├── conf/                 # app_config.yaml、olist_meta_config.yaml
 ├── docker/               # Docker Compose、MySQL 初始化 SQL、ES 插件、Embedding 挂载目录
 ├── frontend/             # React + Vite + Tailwind CSS 前端项目
 ├── prompts/              # SQL 生成、修正、过滤等 Prompt 模板
@@ -144,6 +144,8 @@ shopkeeper-agent/
 <a id="quick-start"></a>
 
 ## 🚀 快速开始
+
+问数服务使用 Olist 巴西电商历史快照。首次启动请按 [Olist 数据导入](docs/olist-dataset.md) 准备数仓，并构建字段、指标和枚举值索引。
 
 当前仓库已经包含一套可直接启动的本地开发环境，你可以按照以下顺序启动项目。
 
@@ -167,16 +169,17 @@ cd shopkeeper-agent
 uv sync
 ```
 
-### 4. 配置大模型 API Key
+### 4. 配置大模型 API Key 和 MySQL 密码
 
 ```bash
 cp .env.example .env
 ```
 
-把 `.env` 中的 `LLM_API_KEY` 替换成真实密钥：
+在本地 `.env` 中填写模型密钥和 MySQL 账号 `baicai1021` 的密码。
 
 ```bash
 LLM_API_KEY=your_real_api_key
+SHOPKEEPER_MYSQL_PASSWORD=your_mysql_password_here
 ```
 
 默认配置使用兼容 OpenAI 接口的硅基流动服务：
@@ -216,12 +219,12 @@ docker compose -f docker/docker-compose.yaml up -d
 | Qdrant        | `6333` |
 | Embedding     | `8081` |
 
-> `docker/mysql/meta.sql` 和 `docker/mysql/dw.sql` 会在 MySQL 容器首次启动时自动初始化元数据库和教学数仓。
+> MySQL 容器首次启动时会创建 `dw_olist` 和 `meta_olist`。Olist 数据由导入脚本写入，详见 [Olist 数据导入](docs/olist-dataset.md)。
 
 ### 7. 构建元数据知识库
 
 ```bash
-uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml
+uv run python -m app.scripts.build_meta_knowledge
 ```
 
 这一步会把表字段元数据写入 MySQL，把字段和指标向量写入 Qdrant，并把字段真实取值写入 Elasticsearch。
@@ -242,7 +245,7 @@ POST http://127.0.0.1:8000/api/query
 
 ```json
 {
-    "query": "统计华北地区的销售总额"
+    "query": "2018 年上半年，圣保罗州已送达订单的商品销售额最高的五个品类是什么？"
 }
 ```
 

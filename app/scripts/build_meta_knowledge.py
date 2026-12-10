@@ -17,6 +17,8 @@ from app.clients.mysql_client_manager import (
     meta_mysql_client_manager,
 )
 from app.clients.qdrant_client_manager import qdrant_client_manager
+from app.conf.app_config import project_root
+from app.models.base import Base
 from app.repositories.es.value_es_repository import ValueESRepository
 from app.repositories.mysql.dw.dw_mysql_repository import DWMySQLRepository
 from app.repositories.mysql.meta.meta_mysql_repository import MetaMySQLRepository
@@ -38,6 +40,19 @@ async def build(config_path: Path, *, metrics_only: bool = False):
     embedding_client_manager.init()
     # 初始化Elasticsearch客户端
     es_client_manager.init()
+
+    try:
+        await build_knowledge(config_path, metrics_only=metrics_only)
+    finally:
+        await meta_mysql_client_manager.close()
+        await dw_mysql_client_manager.close()
+        await qdrant_client_manager.close()
+        await es_client_manager.close()
+
+
+async def build_knowledge(config_path: Path, *, metrics_only: bool):
+    async with meta_mysql_client_manager.engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
 
     async with (
         meta_mysql_client_manager.session_factory() as meta_session,
@@ -65,17 +80,12 @@ async def build(config_path: Path, *, metrics_only: bool = False):
         # 真正进入服务层的构建逻辑
         await meta_knowledge_service.build(config_path, metrics_only=metrics_only)
 
-    # 结束后关闭客户端连接
-    await meta_mysql_client_manager.close()
-    await dw_mysql_client_manager.close()
-    await qdrant_client_manager.close()
-    await es_client_manager.close()
-
-
 if __name__ == "__main__":
     # 解析命令行参数，由外部决定本次构建使用哪份配置文件
     parser = argparse.ArgumentParser()
-    parser.add_argument("-c", "--conf", required=True)
+    parser.add_argument(
+        "-c", "--conf", type=Path, default=project_root / "conf" / "olist_meta_config.yaml"
+    )
     parser.add_argument(
         "--metrics-only",
         action="store_true",
@@ -84,4 +94,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     # 将字符串路径转成 Path，再启动异步 build
-    asyncio.run(build(Path(args.conf), metrics_only=args.metrics_only))
+    asyncio.run(build(args.conf, metrics_only=args.metrics_only))

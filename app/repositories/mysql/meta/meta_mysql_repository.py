@@ -34,6 +34,17 @@ class MetaMySQLRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def upsert_schema(self, tables: list[TableInfo], columns: list[ColumnInfo]):
+        """允许重跑知识库构建，更新已有表和列的元数据。"""
+        for model, entities in ((TableInfoMySQL, tables), (ColumnInfoMySQL, columns)):
+            if entities:
+                statement = insert(model).values([asdict(entity) for entity in entities])
+                await self.session.execute(statement.on_duplicate_key_update(**{
+                    key: statement.inserted[key]
+                    for key in asdict(entities[0])
+                    if key != "id"
+                }))
+
     def save_table_infos(self, table_infos: list[TableInfo]):
         """批量保存表元数据。输入仍然是业务实体，而不是 ORM 模型"""
         self.session.add_all(

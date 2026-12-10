@@ -2,7 +2,7 @@
 MySQL 客户端管理器
 
 统一创建和管理项目中的异步 MySQL 客户端，当前项目会同时连接两套 MySQL
-一套是保存结构化元数据的 meta 数据库，一套是模拟教学数仓的 dw 数据库
+一套保存结构化元数据，一套保存 Olist 数仓数据
 模块对外提供可复用的客户端管理器和 session 工厂
 方便脚本入口 服务层和仓储层按统一方式访问数据库
 """
@@ -64,7 +64,7 @@ if __name__ == "__main__":
     async def test():
         """执行一次简单查询，验证 MySQL 连接与结果结构"""
         async with dw_mysql_client_manager.session_factory() as session:
-            sql = "select * from fact_order limit 10"
+            sql = "select order_id from orders limit 10"
             result = await session.execute(text(sql))
             # mappings().fetchall() 会把结果转成“按列名访问”的行对象列表
             rows = result.mappings().fetchall()

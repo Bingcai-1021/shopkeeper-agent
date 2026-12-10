@@ -58,6 +58,7 @@ class DBInfoState(TypedDict):
 
     dialect: str
     version: str
+    dataset_notes: NotRequired[str]
 
 
 class DataAgentState(TypedDict):

@@ -26,10 +26,9 @@ from app.entities.metric_info import MetricInfo
 class MetricQdrantRepository:
     """负责指标向量集合的创建 写入和基础检索"""
 
-    collection_name = "metric_info_collection"
-
     def __init__(self, client: AsyncQdrantClient):
         self.client = client
+        self.collection_name = app_config.qdrant.metric_collection
 
     async def ensure_collection(self):
         """确保指标向量集合存在，并按当前 Embedding 维度初始化"""

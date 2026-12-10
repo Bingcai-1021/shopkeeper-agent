@@ -11,13 +11,13 @@ from dataclasses import asdict
 
 from elasticsearch import AsyncElasticsearch
 
+from app.conf.app_config import app_config
 from app.entities.value_info import ValueInfo
 
 
 class ValueESRepository:
     """负责字段取值全文索引的创建 写入和基础检索"""
 
-    index_name = "value_index"
     # value 字段使用 IK 分词，这样地区 会员等级 品类等中文值才能按全文方式检索
     index_mappings = {
         "dynamic": False,
@@ -34,6 +34,7 @@ class ValueESRepository:
 
     def __init__(self, client: AsyncElasticsearch):
         self.client = client
+        self.index_name = app_config.es.index_name
 
     async def ensure_index(self):
         """确保字段取值索引已经创建好"""
@@ -56,7 +57,10 @@ class ValueESRepository:
                     {"index": {"_index": self.index_name, "_id": value_info.id}}
                 )
                 batch_operations.append(asdict(value_info))
-            await self.client.bulk(operations=batch_operations)
+            response = await self.client.bulk(operations=batch_operations)
+            if response["errors"]:
+                failures = sum("error" in item["index"] for item in response["items"])
+                raise RuntimeError(f"Elasticsearch 索引 {self.index_name} 写入失败：{failures} 条")
 
     async def search(
         self, keyword: str, score_threshold: float = 0.6, limit: int = 20

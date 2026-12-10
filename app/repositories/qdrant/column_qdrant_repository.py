@@ -18,10 +18,9 @@ from app.entities.column_info import ColumnInfo
 class ColumnQdrantRepository:
     """负责字段向量集合的创建 写入和基础检索"""
 
-    collection_name = "column_info_collection"
-
     def __init__(self, client: AsyncQdrantClient):
         self.client = client
+        self.collection_name = app_config.qdrant.column_collection
 
     async def ensure_collection(self):
         """确保字段向量集合存在，并按配置中的维度初始化"""

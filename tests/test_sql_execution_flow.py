@@ -7,7 +7,13 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
-with redirect_stdout(StringIO()):
+with (
+    redirect_stdout(StringIO()),
+    patch.dict("os.environ", {
+        "LLM_API_KEY": "offline-test",
+        "SHOPKEEPER_MYSQL_PASSWORD": "mysql-test",
+    }),
+):
     from app.agent.graph import graph_builder
 
 
@@ -27,7 +33,7 @@ class RecordingWarehouse:
 
 
 class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
-    original_sql = "SELECT missing_column FROM fact_order"
+    original_sql = "SELECT missing_column FROM orders"
     repaired_sql = "SELECT 1"
 
     def setUp(self):

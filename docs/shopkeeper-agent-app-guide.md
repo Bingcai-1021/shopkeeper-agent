@@ -1,6 +1,6 @@
 # Shopkeeper Agent 源码学习指南
 
-这个项目把电商业务问题转成 MySQL 查询。比如问「统计华北地区的销售总额」，Agent 要先弄清楚「华北」实际存在哪个字段，以及「销售总额」用哪个字段、按什么口径计算，再生成 SQL 并把查询结果流式返回。
+这个项目把电商业务问题转成 MySQL 查询，再以流式方式返回结果。当前项目使用 [Olist 数仓](olist-dataset.md)。文中个别华北地区和 `fact_order` 示例沿用上游教程，用于解释代码流程。
 
 本文逐个解释当前工作区 `app/` 下的 **65 个 Python 文件**，其中 53 个是实现或练习文件，12 个是 `__init__.py`。`main.py`、YAML、提示词和初始化 SQL 位于 `app/` 外，只在理解调用关系时引用。示例用于说明数据流，实际关键词、模型输出与查询结果会随配置和数据变化。
 
@@ -19,7 +19,7 @@
 
 ## 1. 两条主线
 
-**构建阶段**把业务说明和真实数仓信息整理成可查的知识。入口是 `python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml`。通常在准备环境或更新知识时运行。
+**构建阶段**把业务说明和真实数仓信息整理成可查的知识。入口是 `python -m app.scripts.build_meta_knowledge`。通常在准备环境或更新知识时运行。
 
 **问数阶段**接收用户问题，查已经建好的知识，再去数仓计算答案。入口是 `POST /api/query`，API 的每次请求会创建自己的图状态。
 
@@ -48,7 +48,7 @@ flowchart LR
 | Embedding 服务 | 把文字转成向量 | 让自然语言和已建索引的业务描述可以计算相似度 |
 | LLM | 扩展检索词、筛选候选、生成和修正 SQL | 根据候选表、字段值和指标口径组织 SQL |
 
-`meta` 和 `dw` 是两个逻辑库。当前工程配置可让它们连接同一个 Docker MySQL 服务。事实表 `fact_order` 保存业务记录，维度表 `dim_region` 提供解释订单地区所需的属性，查询时可通过 `region_id` 关联。参见 [业务数仓初始化](../docker/mysql/dw.sql)和[元数据库初始化](../docker/mysql/meta.sql)。
+`meta_olist` 保存元数据，`dw_olist` 保存 Olist 订单、客户和支付等数据。两个逻辑库可以连接同一个 MySQL 实例。 [Olist 初始化与导入](olist-dataset.md)
 
 ## 2. API 和查询服务
 
@@ -98,19 +98,19 @@ flowchart LR
 
 ### [app/conf/meta_config.py](../app/conf/meta_config.py)
 
-它定义的是构建知识库所需的**业务配置结构**。`TableConfig` 描述表名、角色、说明和 `columns`。`ColumnConfig` 描述列名、角色、说明、别名以及 `sync`。`MetricConfig` 描述指标名、口径、别名和依赖列 `relevant_columns`。顶层 `MetaConfig` 的 `tables`、`metrics` 可为空，因此可以只跑其中一个构建分支。实际 YAML 在 [conf/meta_config.yaml](../conf/meta_config.yaml)。
+它定义的是构建知识库所需的**业务配置结构**。`TableConfig` 描述表名、角色、说明和 `columns`。`ColumnConfig` 描述列名、角色、说明、别名以及 `sync`。`MetricConfig` 描述指标名、口径、别名和依赖列 `relevant_columns`。顶层 `MetaConfig` 的 `tables`、`metrics` 可为空，因此可以只跑其中一个构建分支。 [Olist 元数据配置](../conf/olist_meta_config.yaml)
 
 举例，`dim_region.region_id` 的 `sync: false` 会跳过 ES 的取值索引，字段本身仍进入元数据与字段向量流程，依旧能用来关联订单和地区表。`province` 的 `sync: true` 则让「北京市」之类的真实字段值可通过 ES 检索。
 
 ### [app/conf/setting.py](../app/conf/setting.py)
 
-这是 `pathlib` 练习文件。它打印 `Path(__file__)`、源文件的位置、`.resolve()` 得到的绝对路径、父目录及 `Path.cwd()`。`__file__` 以代码文件为参照，`cwd()` 以进程启动位置为参照。理解这一区别后，就能看懂为什么应用配置相对源码定位，而 `-c conf/meta_config.yaml` 这样的命令行相对路径依赖启动目录。这里的 `print` 位于模块顶层，导入也会运行。
+这是 `pathlib` 练习文件。它打印 `Path(__file__)`、源文件的位置、`.resolve()` 得到的绝对路径、父目录及 `Path.cwd()`。`__file__` 以代码文件为参照，`cwd()` 以进程启动位置为参照。显式传入 `-c conf/olist_meta_config.yaml` 时，相对路径以启动目录为准。这里的 `print` 位于模块顶层，导入也会运行。
 
 ### [app/clients/mysql_client_manager.py](../app/clients/mysql_client_manager.py)
 
 `MySQLClientManager` 把 `DBConfig` 转成 `mysql+asyncmy://...` 连接地址，用 SQLAlchemy 创建 `AsyncEngine` 和 `async_sessionmaker`。Engine 管理连接池，`pool_pre_ping=True` 会在取用连接时做存活检查。Session 工厂按需创建 `AsyncSession`，一次 Session 管理一组数据库操作和事务。配置中的 `expire_on_commit=False` 使提交后 ORM 已加载属性不会默认过期。`close()` 调用 `dispose()` 释放引擎连接池。
 
-模块提供 `meta_mysql_client_manager` 和 `dw_mysql_client_manager` 两个实例，分别使用各自的数据库配置。直接用 `-m` 运行本模块会尝试查询 `fact_order LIMIT 10`，并打印结果列表、首行的 `RowMapping` 类型及 `order_id`。这一示例可以帮助理解「连接已初始化」和「SQL 成功查询」相差哪一步。
+模块提供 `meta_mysql_client_manager` 和 `dw_mysql_client_manager` 两个实例，分别使用各自的数据库配置。直接用 `-m` 运行本模块会从 `orders` 表读取最多 10 个 `order_id`。
 
 ### [app/clients/mysql_exercise.py](../app/clients/mysql_exercise.py)
 
@@ -170,7 +170,7 @@ flowchart LR
 | [app/models/metric_info.py](../app/models/metric_info.py) · `MetricInfoMySQL` | 映射 `meta.metric_info`。保存指标编码、名称和说明，以及 JSON 类型的 `relevant_columns`、`alias`。 |
 | [app/models/column_metric.py](../app/models/column_metric.py) · `ColumnMetricMySQL` | 映射 `meta.column_metric`。`column_id`、`metric_id` 组成联合主键，同一列和指标的组合只应出现一次。 |
 
-`Mapped[...]` 标记 SQLAlchemy 管理的属性，`mapped_column(...)` 指定列定义。主流程里的这些类可用于 ORM 插入与查询，实际的 `meta` 建库建表脚本位于 [docker/mysql/meta.sql](../docker/mysql/meta.sql)。`ValueInfo` 走 Elasticsearch，所以不需要相应的 Meta MySQL ORM 类。
+`Mapped[...]` 标记 SQLAlchemy 管理的属性，`mapped_column(...)` 指定列定义。知识库构建脚本通过这些模型创建 `meta_olist` 的表，并使用 ORM 插入与查询。`ValueInfo` 保存在 Elasticsearch。
 
 ### 四个 Mapper 文件
 
@@ -393,7 +393,7 @@ flowchart TD
 
 ## 10. 用一个问题串起来
 
-假设已经建好知识库，请求中传入「统计华北地区的销售总额」。[数仓初始化 SQL](../docker/mysql/dw.sql) 和 [知识库配置](../conf/meta_config.yaml) 包含这个例子要用的字段、值与指标。
+下面用上游教程的「统计华北地区的销售总额」示意历史执行流程。在当前 Olist 库可运行圣保罗州销售额等对应查询。 [Olist 参考 SQL](../examples/olist_reference.sql)
 
 | 步骤 | 可能出现的中间信息 | 下一步怎么用 |
 | --- | --- | --- |
@@ -406,7 +406,7 @@ flowchart TD
 | 补环境、生成与校验 | 当前日期、MySQL 方言、SQL 草稿、`EXPLAIN` 结果 | 决定直接执行，还是先修正。 |
 | 执行 | `[{"销售总额": ...}]` | 作为 SSE 的 `result.data` 返回。 |
 
-对照真实表结构，一条用于理解的 SQL 可以写成：
+对照上游教程的表结构，一条示意 SQL 可以写成：
 
 ```sql
 SELECT SUM(o.order_amount) AS `销售总额`
@@ -435,7 +435,7 @@ data: {"type":"result","data":[{"销售总额":12345}]}
 | 顺序 | 读或运行什么 | 读完能回答的问题 |
 | --- | --- | --- |
 | 1. ORM 和数据库 | 跑 `mysql_exercise`，再对照 MySQL manager 和 DW 仓储 | `Engine`、`Session`、ORM 对象和实际 SQL 的关系是什么？ |
-| 2. 配置和知识库 | 比较 `app_config.yaml`、`meta_config.yaml`，追踪构建脚本和 Service | 一列从 YAML 变成 `ColumnInfo`，还补了哪些真实数据？ |
+| 2. 配置和知识库 | 比较 `app_config.yaml`、`olist_meta_config.yaml`，追踪构建脚本和 Service | 一列从 YAML 变成 `ColumnInfo`，还补了哪些真实数据？ |
 | 3. 向量和全文检索 | 并排看两个 Qdrant 仓储和 ES 仓储 | 「订单金额」和「华北」分别进哪个索引，搜索结果长什么样？ |
 | 4. 图和节点 | 先看 `graph.py` 与 `state.py`，再追 `recall_value` 和 `merge_retrieved_info` | ES 命中值如何变成模型提示词里的字段样例？ |
 | 5. API 与输出 | 对照路由、`QueryService` 和 `run_sql` | 为什么最终数据在 SSE 中能看见，却没有单独的结果 State 键？ |
@@ -455,7 +455,7 @@ python -m app.agent.graph
 
 `-m` 表示从模块搜索路径找到末尾的模块并以主模块运行。在项目根目录启动时，`from app...` 这类包导入能定位到 `app`。带 `if __name__ == "__main__":` 的测试代码只在以主模块运行时触发。`mysql_exercise.py` 则把练习流程写在了模块顶层。
 
-如果尚未初始化知识库，仓库文档中的构建命令是 `uv run python -m app.scripts.build_meta_knowledge -c conf/meta_config.yaml`，会写入 Meta MySQL、Qdrant 和 ES。按 [README 的启动说明](../README.md#quick-start) 准备相应服务与模型。已经构建过的环境先核对已有数据，直接重复构建可能遇到第 6 节所说的主键重复。
+初始化或更新知识库时运行 `uv run python -m app.scripts.build_meta_knowledge`，同步 MySQL 元数据、Qdrant 向量和 Elasticsearch 字段值。 [启动说明](../README.md#quick-start)
 
 ### 从症状反推该读哪个文件
 
@@ -464,9 +464,9 @@ python -m app.agent.graph
 | `No module named 'app'` | 检查是否在项目根目录用 `-m` 运行带绝对包导入的模块。 |
 | MySQL 报 `1045 Access denied` | 核对 `app_config.yaml` 的 `db_dw` 或 `db_meta` 指向哪个实例，以及该实例里的账号。当前 Docker 对外端口是 `3307`，容器内部 MySQL 端口是 `3306`。 |
 | 向量写入或搜索报维度不符 | 对照 Embedding 模型输出维度和 Qdrant 集合配置。`ensure_collection()` 只在集合缺失时创建。 |
-| ES 连通但搜不到地区 | 依次确认字段 `sync`、业务 `value_index` 是否有文档、实际查询词及 `min_score`。刚批量写完时还要考虑索引刷新。 |
+| ES 连通但搜不到地区 | 依次确认字段 `sync`、`olist_value_index` 是否有文档、实际查询词及 `min_score`。刚批量写完时还要考虑索引刷新。 |
 | 候选字段有了，SQL 却缺关联键 | 对照合并节点补齐的 `table_infos` 和 `filter_table` 裁剪结果。 |
-| SQL 跑通但金额不合理 | 对照 `meta_config.yaml` 中指标描述和 `relevant_columns`，再检查 SQL 的聚合列与表关联。比如当前 `AOV` 描述写的是订单成交金额平均值，依赖列却指向 `order_quantity`，两处定义需要对照业务口径理解。 |
+| SQL 跑通但金额不合理 | 对照 `olist_meta_config.yaml` 中的指标描述和依赖列，核对 SQL 的聚合粒度及表关联。跨支付和商品明细对账时，检查是否用订单粒度汇总。 |
 
 ### 三个源码追踪练习
 

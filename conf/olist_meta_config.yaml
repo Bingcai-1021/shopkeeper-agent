@@ -1,0 +1,295 @@
+# Olist Kaggle 官方快照的六张表及订单级金额视图。
+tables:
+  - name: orders
+    role: fact
+    description: 订单头，一行一笔订单。客户地区、订单状态、下单时间、发货与送达时间从这里关联或查询。
+    columns:
+      - name: order_id
+        role: primary_key
+        description: 订单编号
+        alias: [订单ID]
+        sync: false
+      - name: customer_id
+        role: foreign_key
+        description: 关联 customers.customer_id 的订单购买记录标识
+        alias: [下单客户ID]
+        sync: false
+      - name: order_status
+        role: dimension
+        description: 订单状态。delivered 表示已送达，canceled 表示已取消
+        alias: [状态, 订单状态, 已送达, 已取消]
+        sync: true
+      - name: order_purchase_timestamp
+        role: dimension
+        description: 下单时间，销售及订单日期默认以此为准
+        alias: [下单日, 购买月份, 订单时间]
+        sync: false
+      - name: order_approved_at
+        role: dimension
+        description: 订单审核或付款批准时间
+        alias: [确认时间]
+        sync: false
+      - name: order_delivered_carrier_date
+        role: dimension
+        description: 订单交给物流承运商的实际时间
+        alias: [发货时间, 交运时间]
+        sync: false
+      - name: order_delivered_customer_date
+        role: dimension
+        description: 实际送达时间，空值表示无记录
+        alias: [签收日期, 送达时间, 履约]
+        sync: false
+      - name: order_estimated_delivery_date
+        role: dimension
+        description: 承诺送达日期。比对履约时使用自然日
+        alias: [预计送达, 承诺日期, 超期]
+        sync: false
+
+  - name: order_items
+    role: fact
+    description: 订单商品明细，一行一件商品。order_id 与 order_item_id 构成复合主键。用于按品类、商品或卖家统计销售。
+    columns:
+      - name: order_id
+        role: foreign_key
+        description: 关联 orders.order_id，同一订单可以有多件商品
+        alias: [订单ID]
+        sync: false
+      - name: order_item_id
+        role: primary_key
+        description: 同一订单内的商品明细序号
+        alias: [订单行]
+        sync: false
+      - name: product_id
+        role: foreign_key
+        description: 关联 products.product_id
+        alias: [商品ID]
+        sync: false
+      - name: seller_id
+        role: foreign_key
+        description: 关联 sellers.seller_id
+        alias: [卖家ID, 商家ID]
+        sync: false
+      - name: shipping_limit_date
+        role: dimension
+        description: 卖家最晚应将商品交给物流的时间
+        alias: [发货截止时间]
+        sync: false
+      - name: price
+        role: measure
+        description: 该件商品的金额，单位 BRL，不含运费
+        alias: [销售额, GMV, 商品金额]
+        sync: false
+      - name: freight_value
+        role: measure
+        description: 该商品行的运费，单位 BRL
+        alias: [运费, 物流费用]
+        sync: false
+
+  - name: order_payments
+    role: fact
+    description: 支付记录，一行一次支付序号。同一订单可能拆分多个支付方式。
+    columns:
+      - name: order_id
+        role: foreign_key
+        description: 关联 orders.order_id，一笔订单可有多行支付
+        alias: [订单ID]
+        sync: false
+      - name: payment_sequential
+        role: primary_key
+        description: 订单内支付序号，与 order_id 一起唯一
+        alias: [第几次付款]
+        sync: false
+      - name: payment_type
+        role: dimension
+        description: 支付方式，包括 credit_card、boleto、voucher、debit_card
+        alias: [支付方式, 信用卡, 凭证, 代金券]
+        sync: true
+      - name: payment_installments
+        role: dimension
+        description: 支付分期数
+        alias: [分期, 分期数]
+        sync: false
+      - name: payment_value
+        role: measure
+        description: 该条支付记录的金额，单位 BRL
+        alias: [付款金额, 实付金额]
+        sync: false
+
+  - name: customers
+    role: dim
+    description: 每个 customer_id 是一笔订单对应的客户位置记录，同一买家跨订单用 customer_unique_id 识别。
+    columns:
+      - name: customer_id
+        role: primary_key
+        description: 订单侧客户记录编号，关联 orders.customer_id
+        alias: [订单客户ID]
+        sync: false
+      - name: customer_unique_id
+        role: dimension
+        description: 可跨订单识别同一个买家的匿名标识，复购按此计算
+        alias: [买家ID, 唯一客户, 复购用户]
+        sync: false
+      - name: customer_zip_code_prefix
+        role: dimension
+        description: 客户五位邮编前缀
+        alias: [买家邮编]
+        sync: false
+      - name: customer_city
+        role: dimension
+        description: 客户所在城市，原始葡语城市名
+        alias: [买家城市, 圣保罗市]
+        sync: true
+      - name: customer_state
+        role: dimension
+        description: 客户所在州的两位代码，SP 表示圣保罗州，RJ 表示里约热内卢州
+        alias: [买家地区, 圣保罗州, 州, 巴西州]
+        sync: true
+
+  - name: products
+    role: dim
+    description: 一行一个商品。品类同时保留葡语原值与发布方提供的英文映射。
+    columns:
+      - name: product_id
+        role: primary_key
+        description: 商品编号
+        alias: [商品ID, 产品ID]
+        sync: false
+      - name: product_category_name
+        role: dimension
+        description: 葡语原始品类名
+        alias: [葡语品类]
+        sync: true
+      - name: category_en
+        role: dimension
+        description: 英文品类名，例如 health_beauty 表示健康美容，未映射时为 NULL
+        alias: [品类, 商品类别, 健康美容]
+        sync: true
+      - name: product_name_length
+        role: dimension
+        description: 商品标题长度
+        alias: [标题长度]
+        sync: false
+      - name: product_description_length
+        role: dimension
+        description: 商品描述长度
+        alias: [描述长度]
+        sync: false
+      - name: product_photos_qty
+        role: dimension
+        description: 商品图片数
+        alias: [商品图片]
+        sync: false
+      - name: product_weight_g
+        role: dimension
+        description: 商品克重
+        alias: [重量]
+        sync: false
+      - name: product_length_cm
+        role: dimension
+        description: 商品长度，单位厘米
+        alias: [商品长度]
+        sync: false
+      - name: product_height_cm
+        role: dimension
+        description: 商品高度，单位厘米
+        alias: [商品高度]
+        sync: false
+      - name: product_width_cm
+        role: dimension
+        description: 商品宽度，单位厘米
+        alias: [商品宽度]
+        sync: false
+
+  - name: sellers
+    role: dim
+    description: 一行一个卖家。商品行中的 seller_id 决定实际卖家。
+    columns:
+      - name: seller_id
+        role: primary_key
+        description: 卖家匿名编号
+        alias: [卖家ID, 商家ID]
+        sync: false
+      - name: seller_zip_code_prefix
+        role: dimension
+        description: 卖家五位邮编前缀
+        alias: [卖家邮编]
+        sync: false
+      - name: seller_city
+        role: dimension
+        description: 卖家所在城市
+        alias: [卖家城市]
+        sync: true
+      - name: seller_state
+        role: dimension
+        description: 卖家所在州的两位代码，与客户所在地分开
+        alias: [卖家地区, 卖家州]
+        sync: true
+
+  - name: order_financials
+    role: fact
+    description: 订单金额视图，一行一笔订单。商品与支付在订单粒度分别聚合，避免多对多重复计价。
+    columns:
+      - name: order_id
+        role: primary_key
+        description: 订单唯一标识，关联 orders.order_id
+        alias: [订单ID]
+        sync: false
+      - name: merchandise_amount
+        role: measure
+        description: 每笔订单全部商品金额之和，不含运费，单位 BRL
+        alias: [订单商品金额, 客单价]
+        sync: false
+      - name: freight_amount
+        role: measure
+        description: 每笔订单的总运费，单位 BRL
+        alias: [订单运费]
+        sync: false
+      - name: paid_amount
+        role: measure
+        description: 每笔订单的各条支付金额之和，单位 BRL
+        alias: [实付金额, 订单支付总额]
+        sync: false
+      - name: item_count
+        role: measure
+        description: 该笔订单的商品行数
+        alias: [商品件数, 订单件数]
+        sync: false
+      - name: payment_count
+        role: measure
+        description: 该笔订单的支付记录条数
+        alias: [支付笔数]
+        sync: false
+
+metrics:
+  - name: GMV
+    description: 已送达订单的商品金额之和，单位 BRL，不含运费。按商品、品类或卖家用 order_items.price，按订单汇总可用 order_financials.merchandise_amount。默认按下单日期。
+    alias: [销售额, 商品销售额, 成交额, GMV]
+    relevant_columns: [order_items.price, orders.order_status, orders.order_purchase_timestamp]
+  - name: ORDER_COUNT
+    description: 按订单日期计算订单数。订单头一行一笔，关联明细后按 orders.order_id 去重。用户指定状态时按实际状态过滤。
+    alias: [订单数, 订单量, 下单笔数]
+    relevant_columns: [orders.order_id, orders.order_purchase_timestamp]
+  - name: UNITS_SOLD
+    description: 已送达订单的商品件数，商品明细一行一件，取明细行数。默认按下单日期。
+    alias: [销量, 件数, 销售件数]
+    relevant_columns: [order_items.order_item_id, orders.order_status, orders.order_purchase_timestamp]
+  - name: AOV
+    description: 已送达订单的客单价等于订单商品金额之和除以订单数，单位 BRL，不含运费。按订单粒度使用 order_financials。
+    alias: [客单价, 订单均价, 平均订单金额]
+    relevant_columns: [order_financials.merchandise_amount, orders.order_status, orders.order_purchase_timestamp]
+  - name: PAID_AMOUNT
+    description: 实付金额是支付记录金额之和，单位 BRL。全订单汇总可用 order_financials.paid_amount，按支付方式用 order_payments.payment_value。
+    alias: [实付, 支付金额, 付款金额]
+    relevant_columns: [order_financials.paid_amount, order_payments.payment_value, order_payments.payment_type, orders.order_purchase_timestamp]
+  - name: FREIGHT_AMOUNT
+    description: 运费取商品明细的 freight_value 之和，订单粒度用 order_financials.freight_amount，不并入商品销售额。
+    alias: [运费, 物流费用]
+    relevant_columns: [order_items.freight_value, order_financials.freight_amount, orders.order_purchase_timestamp]
+  - name: LATE_DELIVERY_RATE
+    description: 实际送达自然日晚于预计送达自然日记为超期。以超期订单数除以已送达且两日期齐全的订单数，乘以 100 得到百分比。默认按下单日期选订单。
+    alias: [送达超期率, 延迟率, 物流超期率]
+    relevant_columns: [orders.order_status, orders.order_delivered_customer_date, orders.order_estimated_delivery_date, orders.order_purchase_timestamp, customers.customer_state]
+  - name: REPEAT_BUYER_90D
+    description: 首次已送达订单落入指定期间且在之后 90 天内还有一笔已送达订单的买家数，按 customer_unique_id 去重。先在完整快照找首次，再筛选队列。
+    alias: [90天复购, 回购用户, 复购买家, 复购客户]
+    relevant_columns: [customers.customer_unique_id, orders.order_purchase_timestamp, orders.order_status, orders.order_id]
