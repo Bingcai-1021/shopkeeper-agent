@@ -1,5 +1,6 @@
 """Business state and validated changes for a conversation turn."""
 
+from calendar import monthrange
 from datetime import date
 from typing import Annotated, Literal
 
@@ -36,7 +37,8 @@ StateCode = Literal[
     "SE",
     "TO",
 ]
-ContextField = Literal["metrics", "period", "group_by", "customer_states"]
+ContextField = Literal["metrics", "period", "group_by", "customer_states", "comparison"]
+ResultReference = Literal["first", "latest"]
 
 OLIST_START = date(2016, 9, 4)
 OLIST_END = date(2018, 10, 18)
@@ -56,12 +58,20 @@ class DateRange(QueryModel):
             raise ValueError("日期范围的结束日应晚于起始日")
         return self
 
+    def previous_year(self) -> "DateRange":
+        def shift(day: date) -> date:
+            year = day.year - 1
+            return date(year, day.month, min(day.day, monthrange(year, day.month)[1]))
+
+        return DateRange(start=shift(self.start), end=shift(self.end))
+
 
 class QueryContext(QueryModel):
     metrics: tuple[Metric, ...] = ()
     period: DateRange | None = None
     group_by: tuple[Dimension, ...] = ()
     customer_states: tuple[StateCode, ...] = ()
+    comparison: Literal["previous_year"] | None = None
 
 
 class MetricChange(QueryModel):
@@ -81,6 +91,10 @@ class StatesChange(QueryModel):
 
 class ClearStates(QueryModel):
     op: Literal["clear_states"]
+
+
+class ClearComparison(QueryModel):
+    op: Literal["clear_comparison"]
 
 
 class SetPeriod(DateRange):
@@ -106,13 +120,27 @@ class RelativePeriod(QueryModel):
 
 
 class QueryDelta(QueryModel):
-    intent: Literal["new_topic", "refine", "clarify", "unsupported"]
+    intent: Literal[
+        "new_topic",
+        "refine",
+        "clarify",
+        "unsupported",
+        "compare",
+        "analysis",
+        "reference",
+        "visualize",
+        "reset",
+        "chat",
+        "preference",
+        "forget",
+    ]
     changes: tuple[
         Annotated[
             MetricChange
             | GroupChange
             | StatesChange
             | ClearStates
+            | ClearComparison
             | SetPeriod
             | RelativePeriod,
             Field(discriminator="op"),
@@ -120,6 +148,22 @@ class QueryDelta(QueryModel):
         ...,
     ] = Field(default=(), max_length=12)
     message: str = Field(default="", max_length=256)
+    reference: ResultReference = "latest"
+    start_new: bool = False
+    explain: bool = False
+
+    @model_validator(mode="after")
+    def validate_action(self):
+        if self.changes and self.intent not in (
+            "new_topic",
+            "refine",
+            "clarify",
+            "compare",
+        ):
+            raise ValueError("该意图不能同时修改查询条件")
+        if (self.start_new or self.explain) and self.intent != "compare":
+            raise ValueError("只有同比意图可以开启新的对比计划或附加分析")
+        return self
 
 
 class ResolvedQuery(QueryModel):
@@ -127,6 +171,7 @@ class ResolvedQuery(QueryModel):
     context: QueryContext
     changed: tuple[ContextField, ...]
     message: str = ""
+    comparison_period: DateRange | None = None
 
 
 def resolve_query(
@@ -141,8 +186,12 @@ def resolve_query(
             message=delta.message or "当前支持按月份和买家州查询商品销售额或订单数。",
         )
 
-    base = QueryContext() if delta.intent == "new_topic" else previous
+    base = (
+        QueryContext() if delta.intent == "new_topic" or delta.start_new else previous
+    )
     revised = base.model_dump()
+    if delta.intent == "compare":
+        revised["comparison"] = "previous_year"
     for change in delta.changes:
         match change.op:
             case "set_metrics":
@@ -165,6 +214,8 @@ def resolve_query(
                 )
             case "clear_states":
                 revised["customer_states"] = ()
+            case "clear_comparison":
+                revised["comparison"] = None
             case "set_period":
                 revised["period"] = DateRange(start=change.start, end=change.end)
             case "set_relative_period":
@@ -200,4 +251,28 @@ def resolve_query(
             status="clarification", context=context, changed=changed, message=message
         )
 
-    return ResolvedQuery(status="ready", context=context, changed=changed)
+    comparison_period = None
+    if context.comparison and context.period:
+        try:
+            comparison_period = context.period.previous_year()
+        except ValueError:
+            return ResolvedQuery(
+                status="clarification",
+                context=context,
+                changed=changed,
+                message="这段时间无法对应到去年的有效区间，请调整同比日期。",
+            )
+        if comparison_period.start < OLIST_START or comparison_period.end > OLIST_END:
+            return ResolvedQuery(
+                status="outside_coverage",
+                context=context,
+                changed=changed,
+                message="去年同期超出 Olist 数据覆盖范围（2016-09-04 至 2018-10-17），请调整当前时段。",
+            )
+
+    return ResolvedQuery(
+        status="ready",
+        context=context,
+        changed=changed,
+        comparison_period=comparison_period,
+    )

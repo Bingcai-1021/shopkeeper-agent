@@ -10,11 +10,6 @@ export type ProgressEvent = {
   status: ProgressStatus;
 };
 
-export type ResultEvent = {
-  type: "result";
-  data: unknown;
-};
-
 export type ErrorEvent = {
   type: "error";
   message: string;
@@ -25,15 +20,23 @@ export type QueryContext = {
   period: { start: string; end: string } | null;
   group_by: ("month" | "customer_state")[];
   customer_states: string[];
+  comparison?: "previous_year" | null;
+};
+
+export type TrendChartSpec = {
+  x: "month";
+  series: { key: string; label: string }[];
 };
 
 export type TurnOutcome = {
-  status: "ok" | "empty" | "clarification" | "outside_coverage" | "unsupported" | "error" | "interrupted";
+  status: "ok" | "empty" | "clarification" | "outside_coverage" | "unsupported" | "error" | "interrupted" | "notice";
   message: string;
   context?: QueryContext;
   changed?: (keyof QueryContext)[];
   data?: unknown;
   result_id?: string;
+  comparison_period?: { start: string; end: string };
+  chart?: TrendChartSpec;
 };
 
 export type Conversation = {
@@ -42,7 +45,13 @@ export type Conversation = {
   turns: { id: string; query: string; created_at: string; outcome: TurnOutcome }[];
 };
 
-export type AgentEvent = ProgressEvent | ResultEvent | ErrorEvent | {
+export type ConversationSummary = {
+  id: string;
+  title: string | null;
+  updated_at: string | null;
+};
+
+export type AgentEvent = ProgressEvent | ErrorEvent | {
   type: "turn_result";
   turn_id: string;
   revision: number;
@@ -68,4 +77,6 @@ export type ChatMessage = {
   changed?: (keyof QueryContext)[];
   contextPending?: boolean;
   resultId?: string;
+  comparisonPeriod?: { start: string; end: string };
+  chart?: TrendChartSpec;
 };

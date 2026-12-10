@@ -17,7 +17,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.agent.query_context import QueryContext
+from app.agent.query_context import QueryContext, ResultReference
 from app.models.base import Base
 
 TURN_LEASE = timedelta(minutes=2)
@@ -86,6 +86,44 @@ class ConversationRepository:
         async with self.sessions.begin() as session:
             session.add(Conversation(id=conversation_id, owner=owner))
         return conversation_id
+
+    async def list_conversations(self, owner: str) -> list[dict]:
+        first_question = (
+            select(ConversationTurn.query)
+            .where(
+                ConversationTurn.conversation_id == Conversation.id,
+                ConversationTurn.position == 1,
+            )
+            .scalar_subquery()
+            .label("first_question")
+        )
+        last_activity = (
+            select(ConversationTurn.created_at)
+            .where(ConversationTurn.conversation_id == Conversation.id)
+            .order_by(ConversationTurn.position.desc())
+            .limit(1)
+            .scalar_subquery()
+            .label("last_activity")
+        )
+        statement = (
+            select(Conversation.id, first_question, last_activity)
+            .where(Conversation.owner == owner)
+            .order_by(last_activity.desc(), Conversation.id.desc())
+        )
+        async with self.sessions() as session:
+            result = await session.execute(statement)
+            return [
+                {
+                    "id": row.id,
+                    "title": " ".join(row.first_question.split())[:80]
+                    if row.first_question
+                    else None,
+                    "updated_at": row.last_activity.replace(tzinfo=UTC)
+                    if row.last_activity
+                    else None,
+                }
+                for row in result
+            ]
 
     async def _get(
         self,
@@ -199,6 +237,32 @@ class ConversationRepository:
                 turn_id, revision, context, is_pending=bool(conversation.pending_id)
             )
 
+    async def query_result(
+        self, conversation_id: str, owner: str, reference: ResultReference
+    ) -> dict | None:
+        async with self.sessions() as session:
+            conversation = await self._get(session, conversation_id, owner)
+            if reference == "latest":
+                if conversation.last_success_id is None:
+                    return None
+                turn = await session.get(ConversationTurn, conversation.last_success_id)
+            else:
+                turn = await session.scalar(
+                    select(ConversationTurn)
+                    .where(
+                        ConversationTurn.conversation_id == conversation_id,
+                        ConversationTurn.outcome["status"]
+                        .as_string()
+                        .in_(("ok", "empty")),
+                        ConversationTurn.outcome["result_id"].as_string().is_not(None),
+                    )
+                    .order_by(ConversationTurn.position)
+                    .limit(1)
+                )
+            if turn and turn.outcome and turn.outcome.get("result_id"):
+                return turn.outcome
+            return None
+
     async def finish(
         self, conversation_id: str, owner: str, turn_id: str, outcome: dict
     ) -> int:
@@ -214,6 +278,9 @@ class ConversationRepository:
                 conversation.pending_id = None
             elif status == "clarification":
                 conversation.pending_id = turn_id
+            elif status == "notice" and outcome.get("action") == "reset":
+                conversation.last_success_id = None
+                conversation.pending_id = None
             conversation.active_id = None
             conversation.revision += 1
             return conversation.revision

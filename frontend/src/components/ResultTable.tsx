@@ -4,6 +4,19 @@
  */
 import { Database, FileJson } from "lucide-react";
 
+const columnLabels: Record<string, string> = {
+  month: "月份",
+  customer_state: "买家州",
+  gmv_brl: "商品销售额（BRL）",
+  gmv_brl_previous: "去年同期商品销售额（BRL）",
+  gmv_brl_change: "销售额变化（BRL）",
+  gmv_brl_yoy_pct: "销售额同比（%）",
+  order_count: "订单数",
+  order_count_previous: "去年同期订单数",
+  order_count_change: "订单数变化",
+  order_count_yoy_pct: "订单数同比（%）",
+};
+
 function normalizeRows(data: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(data)) {
     return data.map((item, index) =>
@@ -61,7 +74,7 @@ export function ResultTable({ data }: { data: unknown }) {
                   scope="col"
                   className="border-b border-ink/10 px-4 py-3 font-semibold text-ink/70"
                 >
-                  {column}
+                  {columnLabels[column] ?? column}
                 </th>
               ))}
             </tr>

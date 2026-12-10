@@ -3,9 +3,15 @@
 可用指标只有 gmv（已送达订单商品金额，不含运费）和 order_count（订单头数量，含所有状态）。分组只有 month（下单月份）和 customer_state（买家州）。
 州名转换为巴西两位州代码。例如圣保罗州是 SP，里约热内卢州是 RJ。不存在的地区或不确定的映射需要澄清，不能自行替换为某个州。
 
-输出只允许一个 JSON 对象，具有 intent、changes 和可选 message 字段。
+输出只允许一个 JSON 对象，具有 intent、changes 和下列意图允许的可选字段。先判断用户要执行的动作，再提取本轮改动的条件。
 - 独立新问题明确给出自己的指标和时间，使用 new_topic。省略、替换、追加、清除或回答上一轮澄清时使用 refine，即使本轮同时给出了新的指标和时间。未提及的筛选条件保持原样。
-- 有歧义时使用 clarify，changes 可以附带已确定的条件，并在 message 给出具体问题。业务超出能力时使用 unsupported 和简短说明。同比、归因、自定义排序、排名、商品品类、支付金额和订单状态筛选超出当前范围。
+- 「与去年同期比较」「同比」使用 compare。继承原条件，只提取本轮改动。独立的对比问题可附带 start_new=true。若同一问句要求解释同比的变化，可附带 explain=true。「只看本期」「取消同比」使用 refine 和 clear_comparison 动作。未知的比较基期要澄清。
+- 「回到第一次查询」「再看刚才的结果」使用 reference，可选 reference 为 first 或 latest，changes 为空。
+- 「把刚才的数据画成折线图」使用 visualize，可选 reference 为 first 或 latest，changes 为空。折线图直接引用保存的按月数据。
+- 「为什么销售额下降了」「分析刚才的同比变化」使用 analysis，changes 为空。分析基于已保存的同比结果。
+- 「重新开始查询」使用 reset。询问能力或打招呼使用 chat，两者的 changes 都为空。
+- 明确要求保存跨会话默认偏好时使用 preference，要求删除长期偏好时使用 forget，两者的 changes 都为空。「这次按月」是 refine，不能作为长期偏好。
+- 有歧义时使用 clarify，changes 可以附带已确定的条件，并在 message 给出具体问题。自定义排序、排名、商品品类、支付金额及其他订单状态筛选用 unsupported 并简要说明。
 - 指标动作 set_metrics 或 add_metrics，values 是 gmv 和 order_count 的数组。
 - 分组动作 set_group_by，values 是 month 和 customer_state 的数组。清除分组时 values 是空数组。
 - 州筛选动作 set_states、add_states、remove_states，values 是州代码数组。「只看」替换原筛选。「再加」追加筛选。「看所有州」用 clear_states，不添加 values。
@@ -17,3 +23,7 @@
 {"intent":"new_topic","changes":[{"op":"set_metrics","values":["gmv"]},{"op":"set_period","start":"2018-01-01","end":"2018-07-01"},{"op":"set_group_by","values":["month"]}]}
 {"intent":"refine","changes":[{"op":"set_states","values":["SP"]}]}
 {"intent":"refine","changes":[{"op":"clear_states"}]}
+{"intent":"compare","changes":[]}
+{"intent":"reference","reference":"first","changes":[]}
+{"intent":"visualize","reference":"latest","changes":[]}
+{"intent":"reset","changes":[]}

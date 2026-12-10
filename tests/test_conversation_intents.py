@@ -1,0 +1,142 @@
+from datetime import date
+from importlib.util import find_spec
+from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.agent.query_context import QueryContext, QueryDelta, resolve_query
+from app.agent.turn_actions import compare_rows, replay_result
+from app.models.base import Base
+from app.repositories.mysql.meta.conversation_repository import (
+    CONVERSATION_TABLES,
+    ConversationNotFound,
+    ConversationRepository,
+)
+
+
+class ConversationIntentTests(TestCase):
+    def setUp(self):
+        self.context = QueryContext.model_validate(
+            {
+                "metrics": ["gmv", "order_count"],
+                "period": {"start": "2018-01-01", "end": "2018-07-01"},
+                "group_by": ["month"],
+                "customer_states": ["SP"],
+            }
+        )
+        self.as_of = date(2026, 12, 10)
+
+    def test_yoy_preserves_conditions_and_validates_both_periods(self):
+        result = resolve_query(QueryDelta(intent="compare"), self.context, self.as_of)
+        self.assertEqual(result.status, "ready")
+        self.assertEqual(result.comparison_period.start, date(2017, 1, 1))
+        self.assertEqual(result.comparison_period.end, date(2017, 7, 1))
+        self.assertEqual(result.context.customer_states, ("SP",))
+        self.assertEqual(result.context.group_by, ("month",))
+        self.assertEqual(result.context.metrics, ("gmv", "order_count"))
+
+        earlier = self.context.model_copy(update={"period": result.comparison_period})
+        outside = resolve_query(QueryDelta(intent="compare"), earlier, self.as_of)
+        self.assertEqual(outside.status, "outside_coverage")
+
+    def test_refine_keeps_yoy_and_explicit_clear_restores_single_period(self):
+        compared = resolve_query(QueryDelta(intent="compare"), self.context, self.as_of)
+        refined = resolve_query(
+            QueryDelta.model_validate(
+                {
+                    "intent": "refine",
+                    "changes": [{"op": "set_states", "values": ["RJ"]}],
+                }
+            ),
+            compared.context,
+            self.as_of,
+        )
+        self.assertEqual(refined.comparison_period.start, date(2017, 1, 1))
+        self.assertEqual(refined.context.customer_states, ("RJ",))
+
+        cleared = resolve_query(
+            QueryDelta.model_validate(
+                {"intent": "refine", "changes": [{"op": "clear_comparison"}]}
+            ),
+            refined.context,
+            self.as_of,
+        )
+        self.assertIsNone(cleared.comparison_period)
+        self.assertEqual(cleared.context.customer_states, ("RJ",))
+
+    def test_comparison_aligns_months_and_keeps_zero_baseline_undefined(self):
+        result = compare_rows(
+            self.context,
+            [
+                {"month": "2018-01", "gmv_brl": "12.30", "order_count": 4},
+                {"month": "2018-02", "gmv_brl": "2.00", "order_count": 1},
+            ],
+            [{"month": "2017-01", "gmv_brl": "10.00", "order_count": 2}],
+        )
+        self.assertEqual([row["month"] for row in result], ["2018-01", "2018-02"])
+        self.assertEqual(result[0]["gmv_brl_change"], "2.30")
+        self.assertEqual(result[0]["gmv_brl_yoy_pct"], "23.00")
+        self.assertEqual(result[0]["order_count_previous"], 2)
+        self.assertIsNone(result[1]["gmv_brl_yoy_pct"])
+        self.assertEqual(result[1]["order_count_change"], 1)
+
+    def test_visualization_reuses_saved_result_without_changing_context(self):
+        source = {
+            "status": "ok",
+            "result_id": "historical-result",
+            "context": self.context.model_dump(mode="json"),
+            "data": [{"month": "2018-01", "gmv_brl": "12.30", "order_count": 4}],
+        }
+        chart = replay_result("visualize", source)
+        self.assertEqual(chart["status"], "notice")
+        self.assertEqual(chart["result_id"], "historical-result")
+        self.assertEqual(chart["data"], source["data"])
+        self.assertEqual(chart["chart"]["x"], "month")
+        self.assertEqual(chart["chart"]["series"][0]["key"], "gmv_brl")
+        self.assertEqual(replay_result("reference", source)["status"], "ok")
+        self.assertEqual(replay_result("visualize", None)["status"], "notice")
+
+
+@skipUnless(find_spec("aiosqlite"), "requires the optional SQLite test driver")
+class ConversationResultTests(IsolatedAsyncioTestCase):
+    async def test_reset_releases_both_anchors_and_keeps_owned_history(self):
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                Base.metadata.create_all, tables=CONVERSATION_TABLES
+            )
+        repository = ConversationRepository(
+            async_sessionmaker(engine, expire_on_commit=False)
+        )
+        conversation = await repository.create("owner")
+
+        async def save(revision, label, outcome):
+            claimed = await repository.claim(
+                conversation, "owner", label, revision, label
+            )
+            await repository.finish(conversation, "owner", claimed.turn_id, outcome)
+            return claimed
+
+        context = QueryContext(metrics=("gmv",)).model_dump(mode="json")
+        result = {"status": "ok", "result_id": "saved", "context": context}
+        await save(0, "query", result)
+        await save(1, "clarify", {"status": "clarification", "context": context})
+        self.assertEqual(
+            await repository.query_result(conversation, "owner", "latest"), result
+        )
+        self.assertTrue(
+            (await save(2, "reset", {"status": "notice", "action": "reset"})).is_pending
+        )
+        self.assertIsNone(
+            await repository.query_result(conversation, "owner", "latest")
+        )
+        self.assertEqual(
+            await repository.query_result(conversation, "owner", "first"), result
+        )
+        with self.assertRaises(ConversationNotFound):
+            await repository.query_result(conversation, "another-owner", "first")
+
+        claimed = await repository.claim(conversation, "owner", "new", 3, "new")
+        self.assertFalse(claimed.is_pending)
+        self.assertEqual(claimed.context, QueryContext())

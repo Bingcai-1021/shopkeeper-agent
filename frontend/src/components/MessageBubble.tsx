@@ -5,6 +5,7 @@
 import { Bot, Copy, UserRound } from "lucide-react";
 import { ResultTable } from "./ResultTable";
 import { StepRail } from "./StepRail";
+import { TrendChart } from "./TrendChart";
 import { cn, formatTime, toClipboardText } from "../lib/format";
 import type { ChatMessage, QueryContext } from "../types/agent";
 
@@ -13,6 +14,7 @@ const fieldLabels: Record<keyof QueryContext, string> = {
   period: "下单时间",
   group_by: "分组",
   customer_states: "买家州",
+  comparison: "对比",
 };
 
 function QueryConditions({ context, changed, pending }: {
@@ -25,6 +27,7 @@ function QueryConditions({ context, changed, pending }: {
     period: context.period ? `${context.period.start} 至 ${context.period.end}（不含结束日）` : "",
     group_by: context.group_by.map((dimension) => dimension === "month" ? "月份" : "买家州").join(" · ") || "汇总",
     customer_states: context.customer_states.join(" · ") || "所有州",
+    comparison: context.comparison ? "去年同期" : changed?.includes("comparison") ? "仅本期" : "",
   };
 
   return (
@@ -58,7 +61,7 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
         </div>
       )}
 
-      <div className={cn("max-w-[920px] flex-1", isUser && "flex max-w-[760px] justify-end")}>
+      <div className={cn("min-w-0 max-w-[920px] flex-1", isUser && "flex max-w-[760px] justify-end")}>
         <div
           className={cn(
             "relative border px-5 py-4 shadow-line",
@@ -88,7 +91,7 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
             </div>
           )}
 
-          {!isUser && message.steps?.some((step) => step.step === "理解本轮追问") ? (
+          {!isUser && message.steps?.some((step) => step.step === "识别对话意图") ? (
             <ul className="mt-3 flex flex-wrap gap-2 text-xs text-ink/55">
               {message.steps.map((step) => (
                 <li key={step.step} className="rounded border border-ink/10 px-2 py-1">
@@ -100,6 +103,12 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
           {message.context && (
             <QueryConditions context={message.context} changed={message.changed} pending={message.contextPending} />
           )}
+          {message.comparisonPeriod && (
+            <p className="mt-2 text-xs text-ink/55">
+              去年同期 {message.comparisonPeriod.start} 至 {message.comparisonPeriod.end}（不含结束日）
+            </p>
+          )}
+          {message.chart && <TrendChart data={message.result} spec={message.chart} />}
           {!isUser && message.result !== undefined && <ResultTable data={message.result} />}
           {message.resultId && <p className="mt-2 break-all text-xs text-ink/55">结果编号 {message.resultId}</p>}
 

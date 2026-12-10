@@ -1,8 +1,8 @@
 /**
  * 智能体接口客户端
- * 封装后端 /api/query SSE 流式接口请求与事件解析逻辑
+ * 封装多轮会话的列表、历史与 SSE 接口
  */
-import type { AgentEvent, Conversation } from "../types/agent";
+import type { AgentEvent, Conversation, ConversationSummary } from "../types/agent";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, "") ?? "";
 
@@ -32,7 +32,12 @@ async function request(path: string, init: RequestInit): Promise<Response> {
   return response;
 }
 
-export async function createConversation(signal: AbortSignal): Promise<Conversation> {
+export async function listConversations(signal?: AbortSignal): Promise<ConversationSummary[]> {
+  const response = await request("/api/conversations", { signal });
+  return response.json();
+}
+
+export async function createConversation(signal?: AbortSignal): Promise<Conversation> {
   const response = await request("/api/conversations", { method: "POST", signal });
   return response.json();
 }
@@ -42,11 +47,7 @@ export async function getConversation(id: string, signal?: AbortSignal): Promise
   return response.json();
 }
 
-export function streamQuery(query: string, options: QueryOptions) {
-  return streamEvents("/api/query", { query }, options);
-}
-
-export function streamTurn(conversation: Conversation, query: string, requestId: string, options: QueryOptions) {
+export function streamTurn(conversation: Pick<Conversation, "id" | "revision">, query: string, requestId: string, options: QueryOptions) {
   return streamEvents(`/api/conversations/${encodeURIComponent(conversation.id)}/turns`, {
     query,
     client_request_id: requestId,

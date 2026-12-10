@@ -56,6 +56,15 @@ def sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
+@conversation_router.get("")
+async def list_conversations(
+    request: Request, response: Response, repository: Repository
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    token = request.cookies.get(OWNER_COOKIE)
+    return await repository.list_conversations(owner_for(token)) if token else []
+
+
 @conversation_router.post("", status_code=201)
 async def create_conversation(
     request: Request, response: Response, repository: Repository
@@ -109,6 +118,9 @@ async def submit_turn(
     except ConversationConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
+    async def load_result(reference):
+        return await repository.query_result(conversation_key, owner, reference)
+
     async def stream():
         outcome, revision = claimed.outcome, claimed.revision
         if outcome is None:
@@ -121,7 +133,11 @@ async def submit_turn(
                             "is_pending": claimed.is_pending,
                             "as_of": date.today(),
                         },
-                        context={"warehouse": warehouse, "resolver": resolver},
+                        context={
+                            "warehouse": warehouse,
+                            "resolver": resolver,
+                            "load_result": load_result,
+                        },
                         stream_mode=["values", "custom"],
                     ):
                         if mode == "custom":
