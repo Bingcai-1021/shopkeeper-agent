@@ -127,7 +127,8 @@ async def submit_turn(
         outcome, revision = claimed.outcome, claimed.revision
         if outcome is None:
             try:
-                async with asyncio.timeout(60):
+                # Leave time for one RAG repair within the repository's two-minute lease.
+                async with asyncio.timeout(90):
                     async for mode, data in conversation_graph.astream(
                         {
                             "query": payload.query,
@@ -163,7 +164,10 @@ async def submit_turn(
                 raise
             except Exception as error:
                 logger.error(
-                    "Turn {} failed: {}", claimed.turn_id, type(error).__name__
+                    "Turn {} failed ({}): {}",
+                    claimed.turn_id,
+                    type(error).__name__,
+                    error,
                 )
                 outcome = {
                     "status": "error",

@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.agent.query_context import QueryContext, QueryDelta, resolve_query
+from app.agent.query_context import DateRange, QueryContext, QueryDelta, resolve_query
 from app.agent.turn_actions import compare_rows, replay_result
 from app.models.base import Base
 from app.repositories.mysql.meta.conversation_repository import (
@@ -109,8 +109,160 @@ class ConversationIntentTests(TestCase):
         self.assertEqual(len(compared), 1)
         self.assertEqual(compared[0]["gmv_brl_yoy_pct"], "100.00")
 
+    def test_period_over_period_aligns_previous_month_and_quarter(self):
+        for group, start, end, baseline_start, label, prior_label in (
+            ("month", "2018-08-01", "2018-09-01", "2018-07-01", "2018-08", "2018-07"),
+            ("quarter", "2017-10-01", "2018-01-01", "2017-07-01", "2017-Q4", "2017-Q3"),
+        ):
+            with self.subTest(group=group):
+                context = QueryContext(
+                    metrics=("gmv",),
+                    group_by=(group,),
+                    comparison="previous_period",
+                    period=DateRange(start=start, end=end),
+                )
+                self.assertEqual(
+                    compare_rows(
+                        context,
+                        [{group: label, "gmv_brl": "20.00"}],
+                        [{group: prior_label, "gmv_brl": "10.00"}],
+                        DateRange(start=baseline_start, end=start),
+                    ),
+                    [
+                        {
+                            group: label,
+                            "gmv_brl": "20.00",
+                            "gmv_brl_previous": "10.00",
+                            "gmv_brl_change": "10.00",
+                            "gmv_brl_pop_pct": "100.00",
+                        }
+                    ],
+                )
+
 
 class ConversationRouterTests(IsolatedAsyncioTestCase):
+    async def test_clipped_execution_preserves_request_and_aligns_follow_up_comparison(
+        self,
+    ):
+        with patch.dict(
+            "os.environ",
+            {"LLM_API_KEY": "offline-test", "SHOPKEEPER_MYSQL_PASSWORD": "mysql-test"},
+        ):
+            from app.agent.conversation_graph import conversation_graph
+
+        context = QueryContext.model_validate(
+            {
+                "metrics": ["gmv"],
+                "period": {"start": "2018-01-01", "end": "2019-01-01"},
+                "group_by": ["customer_state"],
+            }
+        )
+        run = AsyncMock(
+            return_value=([{"customer_state": "SP", "gmv_brl": "100.00"}], {})
+        )
+
+        async def invoke(delta, previous):
+            return (
+                await conversation_graph.ainvoke(
+                    {
+                        "query": "question",
+                        "previous": previous,
+                        "is_pending": False,
+                        "as_of": date(2026, 12, 10),
+                    },
+                    context={
+                        "resolver": AsyncMock(return_value=delta),
+                        "warehouse": None,
+                        "load_result": None,
+                    },
+                )
+            )["outcome"]
+
+        with patch("app.agent.conversation_graph.run_plan", run):
+            result = await invoke(QueryDelta(intent="refine"), context)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["context"]["period"]["end"], "2019-01-01")
+            self.assertEqual(
+                result["time_coverage"]["effective_period"]["end"], "2018-10-18"
+            )
+            self.assertEqual(run.await_args.args[1].period.end, date(2018, 10, 18))
+            restored = QueryContext.model_validate(
+                replay_result("reference", result)["context"]
+            )
+            compared = await invoke(QueryDelta(intent="compare"), restored)
+            self.assertEqual(compared["status"], "ok")
+            self.assertEqual(compared["comparison_period"]["end"], "2017-10-18")
+            self.assertIn("共同覆盖", compared["message"])
+            self.assertEqual(run.await_count, 3)
+
+    async def test_chat_and_capabilities_use_recent_context_without_executing_sql(self):
+        from app.agent.conversation_graph import conversation_graph
+
+        previous = QueryContext(
+            metrics=("freight_amount",), group_by=("customer_state",)
+        )
+        history = [{"question": "刚才在分析运费", "status": "ok"}]
+        responder = AsyncMock(return_value="可以解释刚才的运费统计口径。")
+        with patch(
+            "app.agent.conversation_graph.run_plan", new_callable=AsyncMock
+        ) as run:
+            for intent in ("chat", "capabilities"):
+                with self.subTest(intent=intent):
+                    state = await conversation_graph.ainvoke(
+                        {
+                            "query": "接着聊聊刚才的分析",
+                            "previous": previous,
+                            "is_pending": False,
+                            "as_of": date(2026, 12, 10),
+                            "recent": history,
+                        },
+                        context={
+                            "resolver": AsyncMock(
+                                return_value=QueryDelta(intent=intent)
+                            ),
+                            "warehouse": None,
+                            "load_result": None,
+                            "respond": responder,
+                        },
+                    )
+                    self.assertEqual(state["outcome"]["action"], intent)
+                    self.assertEqual(state["outcome"]["status"], "notice")
+                    self.assertNotIn("context", state["outcome"])
+                    responder.assert_awaited_with(
+                        "接着聊聊刚才的分析", previous, history, intent
+                    )
+            run.assert_not_called()
+
+    async def test_exploration_also_uses_the_intersection_for_an_empty_result(self):
+        from app.agent.conversation_graph import conversation_graph
+
+        context = QueryContext.model_validate(
+            {
+                "period": {"start": "2016-01-01", "end": "2017-01-01"},
+                "exploration": "category sales",
+            }
+        )
+        explore = AsyncMock(return_value=([], {}))
+        state = await conversation_graph.ainvoke(
+            {
+                "query": "question",
+                "previous": context,
+                "is_pending": False,
+                "as_of": date(2026, 12, 10),
+            },
+            context={
+                "resolver": AsyncMock(return_value=QueryDelta(intent="refine")),
+                "warehouse": None,
+                "load_result": None,
+                "explore": explore,
+            },
+        )
+        outcome = state["outcome"]
+        self.assertEqual(outcome["status"], "empty")
+        self.assertIn("数据不完整", outcome["message"])
+        self.assertEqual(outcome["context"]["period"]["start"], "2016-01-01")
+        self.assertEqual(explore.await_args.args[0].period.start, date(2016, 9, 4))
+
     async def test_invalid_model_output_retries_and_does_not_create_a_draft(self):
         with patch.dict(
             "os.environ",

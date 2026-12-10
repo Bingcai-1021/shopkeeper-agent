@@ -1,8 +1,19 @@
 from datetime import date
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, Mock
 
-from app.agent.query_context import DateRange, QueryContext, QueryDelta, resolve_query
-from app.repositories.mysql.dw.scoped_olist_query import InvalidExploration, scope_query
+from app.agent.query_context import (
+    DateRange,
+    QueryContext,
+    QueryDelta,
+    SortSpec,
+    resolve_query,
+)
+from app.repositories.mysql.dw.scoped_olist_query import (
+    InvalidExploration,
+    ScopedOlistRepository,
+    scope_query,
+)
 
 
 class ScopedOlistQueryTests(TestCase):
@@ -41,6 +52,50 @@ class ScopedOlistQueryTests(TestCase):
         self.assertNotIn("'RJ'", statement)
         self.assertIn("customer_state IN ('SP')", statement)
 
+    def test_structured_ranking_replaces_stale_sql_order_and_limit(self):
+        context = self.context.model_copy(
+            update={"sort": SortSpec(metric="gmv", direction="asc"), "limit": 3}
+        )
+        statement = scope_query(
+            "SELECT p.category_en, SUM(i.price) AS sales FROM orders AS o "
+            "JOIN order_items AS i ON i.order_id = o.order_id "
+            "JOIN products AS p ON p.product_id = i.product_id "
+            "GROUP BY p.category_en ORDER BY sales DESC LIMIT 5",
+            context,
+        )
+        self.assertIn("ORDER BY `sales` ASC, p.category_en", statement)
+        self.assertTrue(statement.endswith("LIMIT 3"))
+
+    def test_scoped_status_and_structured_grouping(self):
+        context = self.context.model_copy(
+            update={"group_by": ("month",), "order_statuses": ("delivered",)}
+        )
+        statement = scope_query(
+            "SELECT YEAR(o.order_purchase_timestamp) AS year, "
+            "MONTH(o.order_purchase_timestamp) AS month, COUNT(*) AS orders "
+            "FROM orders o WHERE o.order_status = 'canceled' GROUP BY year, month",
+            context,
+        )
+        self.assertIn("o.order_status IN ('delivered')", statement)
+        self.assertNotIn("'canceled'", statement)
+        with self.assertRaises(InvalidExploration):
+            scope_query("SELECT COUNT(*) AS orders FROM orders", context)
+
+    def test_guard_rejects_null_placeholder_and_fanout(self):
+        for sql in (
+            "SELECT COUNT(*), NULL AS average_review FROM orders",
+            "SELECT COUNT(*), CAST(NULL AS DECIMAL) AS average_review FROM orders",
+            "SELECT SUM(i.price) FROM orders o "
+            "JOIN order_items i ON o.order_id = i.order_id "
+            "JOIN order_payments p ON o.order_id = p.order_id",
+            "SELECT SUM(f.merchandise_amount) FROM orders o "
+            "JOIN order_items i ON o.order_id = i.order_id "
+            "JOIN order_financials f ON o.order_id = f.order_id",
+            "SELECT SUM(i.price) FROM orders o JOIN order_items i ON 1 = 1",
+        ):
+            with self.subTest(sql=sql), self.assertRaises(InvalidExploration):
+                scope_query(sql, self.context)
+
     def test_rejects_statements_outside_olist_analytics(self):
         statements = (
             "DELETE FROM orders",
@@ -56,6 +111,14 @@ class ScopedOlistQueryTests(TestCase):
                 self.assertRaises(InvalidExploration),
             ):
                 scope_query(statement, self.context)
+
+    def test_order_review_average_is_not_weighted_by_item_count(self):
+        sql = "SELECT AVG(r.review_score) FROM orders o LEFT JOIN order_reviews r ON o.order_id = r.order_id"
+        self.assertIn("AVG(r.review_score)", scope_query(sql, self.context))
+        with self.assertRaises(InvalidExploration):
+            scope_query(
+                sql + " JOIN order_items i ON o.order_id = i.order_id", self.context
+            )
 
     def test_exploration_keeps_scope_and_switches_back_to_certified_metric(self):
         start = resolve_query(
@@ -78,3 +141,27 @@ class ScopedOlistQueryTests(TestCase):
         )
         self.assertIsNone(revised.context.exploration)
         self.assertEqual(revised.context.period, self.context.period)
+
+
+class ScopedOlistRepositoryTests(IsolatedAsyncioTestCase):
+    async def test_repair_cannot_replace_a_missing_metric_with_a_constant_or_drop_it(
+        self,
+    ):
+        db = Mock(execute=AsyncMock(return_value=Mock(mappings=Mock(return_value=[]))))
+        context = QueryContext(
+            period=DateRange(start=date(2018, 1, 1), end=date(2018, 7, 1))
+        )
+        repository = ScopedOlistRepository(db, context)
+        with self.assertRaises(InvalidExploration):
+            await repository.validate("SELECT NULL AS average_review FROM orders")
+        with self.assertRaises(InvalidExploration):
+            await repository.validate("SELECT COUNT(*) AS orders FROM orders")
+        with self.assertRaises(InvalidExploration):
+            await repository.validate("SELECT 0 AS average_review FROM orders")
+        db.execute.assert_not_awaited()
+
+        sql = "SELECT AVG(r.review_score) AS average_review FROM orders o JOIN order_reviews r ON o.order_id = r.order_id"
+        await repository.validate(sql)
+        await repository.run(sql)
+        explained, executed = (str(call.args[0]) for call in db.execute.await_args_list)
+        self.assertEqual(explained, f"explain {executed}")

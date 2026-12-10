@@ -5,7 +5,7 @@ from unittest import TestCase
 from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import mysql
 
-from app.agent.query_context import QueryContext, QueryDelta, resolve_query
+from app.agent.query_context import DateRange, QueryContext, QueryDelta, resolve_query
 from app.datasets.olist import (
     ORDER_FINANCIALS,
     customers,
@@ -127,6 +127,107 @@ class ConversationPlanTests(TestCase):
         )
         self.assertEqual(result.status, "outside_coverage")
         self.assertEqual(result.context.period.start, date(2026, 1, 1))
+
+    def test_four_date_coverage_cases_use_exclusive_end_boundaries(self):
+        cases = (
+            (None, None, "unspecified", "clarification", None),
+            ("2016-09-04", "2018-10-18", "full", "ready", ("2016-09-04", "2018-10-18")),
+            (
+                "2018-01-01",
+                "2019-01-01",
+                "partial",
+                "ready",
+                ("2018-01-01", "2018-10-18"),
+            ),
+            (
+                "2016-01-01",
+                "2017-01-01",
+                "partial",
+                "ready",
+                ("2016-09-04", "2017-01-01"),
+            ),
+            (
+                "2016-01-01",
+                "2020-01-01",
+                "partial",
+                "ready",
+                ("2016-09-04", "2018-10-18"),
+            ),
+            ("2016-01-01", "2016-09-04", "none", "outside_coverage", None),
+            ("2018-10-18", "2018-11-01", "none", "outside_coverage", None),
+        )
+        for start, end, coverage, status, effective in cases:
+            with self.subTest(start=start, end=end):
+                requested = DateRange(start=start, end=end) if start else None
+                previous = self.previous.model_copy(update={"period": requested})
+                plan = resolve_query(QueryDelta(intent="refine"), previous, self.as_of)
+                self.assertEqual(plan.status, status)
+                self.assertEqual(plan.time_coverage.status, coverage)
+                self.assertEqual(plan.context.period, requested)
+                self.assertEqual(plan.time_coverage.requested_period, requested)
+                self.assertEqual(
+                    plan.time_coverage.effective_period,
+                    DateRange(start=effective[0], end=effective[1])
+                    if effective
+                    else None,
+                )
+
+    def test_yoy_uses_the_same_calendar_window_in_both_periods(self):
+        cases = (
+            (
+                "2018-01-01",
+                "2019-01-01",
+                ("2018-01-01", "2018-10-18"),
+                ("2017-01-01", "2017-10-18"),
+            ),
+            (
+                "2017-09-01",
+                "2017-10-01",
+                ("2017-09-04", "2017-10-01"),
+                ("2016-09-04", "2016-10-01"),
+            ),
+            ("2017-01-01", "2017-02-01", None, None),
+        )
+        for start, end, current, baseline in cases:
+            with self.subTest(start=start):
+                context = self.previous.model_copy(
+                    update={"period": DateRange(start=start, end=end)}
+                )
+                plan = resolve_query(QueryDelta(intent="compare"), context, self.as_of)
+                if current:
+                    self.assertEqual(plan.status, "ready")
+                    self.assertEqual(
+                        plan.time_coverage.effective_period,
+                        DateRange(start=current[0], end=current[1]),
+                    )
+                    self.assertEqual(
+                        plan.comparison_period,
+                        DateRange(start=baseline[0], end=baseline[1]),
+                    )
+                    self.assertEqual(plan.context.period, context.period)
+                else:
+                    self.assertEqual(plan.status, "outside_coverage")
+                    self.assertEqual(plan.comparison_coverage.status, "none")
+                    self.assertIsNone(plan.comparison_period)
+
+    def test_period_over_period_rejects_different_lengths_and_accepts_equal_months(
+        self,
+    ):
+        delta = QueryDelta(intent="compare", comparison="previous_period")
+        for start, end, status in (
+            ("2018-02-01", "2018-03-01", "clarification"),
+            ("2018-08-01", "2018-09-01", "ready"),
+        ):
+            with self.subTest(start=start):
+                context = self.previous.model_copy(
+                    update={"period": DateRange(start=start, end=end)}
+                )
+                plan = resolve_query(delta, context, self.as_of)
+                self.assertEqual(plan.status, status)
+                self.assertEqual(plan.time_coverage.status, "full")
+                self.assertEqual(plan.comparison_coverage.status, "full")
+                if status == "ready":
+                    self.assertEqual(plan.comparison_period.start, date(2018, 7, 1))
 
     def test_compiler_reconciles_gmv_and_order_count_at_order_grain(self):
         engine = create_engine("sqlite://")

@@ -1,4 +1,4 @@
-# Olist Kaggle 官方快照的六张表及订单级金额视图。
+# Olist Kaggle 官方快照的七张表及订单级金额视图。
 tables:
   - name: orders
     role: fact
@@ -113,6 +113,21 @@ tables:
         role: measure
         description: 该条支付记录的金额，单位 BRL
         alias: [付款金额, 实付金额]
+        sync: false
+
+  - name: order_reviews
+    role: fact
+    description: 已评分订单表，一行一笔订单，只保留每笔订单最新的一条有效评分。
+    columns:
+      - name: order_id
+        role: primary_key
+        description: 已评分订单的唯一标识，关联 orders.order_id
+        alias: [订单ID]
+        sync: false
+      - name: review_score
+        role: measure
+        description: 每笔订单的最新有效评价分数，取 1 至 5 的整数
+        alias: [评价分数, 评分, 星级]
         sync: false
 
   - name: customers
@@ -281,10 +296,22 @@ metrics:
     description: 实付金额是支付记录金额之和，单位 BRL。全订单汇总可用 order_financials.paid_amount，按支付方式用 order_payments.payment_value。
     alias: [实付, 支付金额, 付款金额]
     relevant_columns: [order_financials.paid_amount, order_payments.payment_value, order_payments.payment_type, orders.order_purchase_timestamp]
+  - name: PAYMENT_ORDERS
+    description: 统计有支付记录的不同订单数。在每种支付方式内同一订单只计一次，一笔订单采用多种支付方式时可出现在多个分组。
+    alias: [支付订单数, 支付订单数量, 付款订单数]
+    relevant_columns: [order_payments.order_id, order_payments.payment_type, orders.order_purchase_timestamp]
   - name: FREIGHT_AMOUNT
     description: 运费取商品明细的 freight_value 之和，订单粒度用 order_financials.freight_amount，不并入商品销售额。
     alias: [运费, 物流费用]
     relevant_columns: [order_items.freight_value, order_financials.freight_amount, orders.order_purchase_timestamp]
+  - name: AVG_DELIVERY_DAYS
+    description: 对已送达订单计算从下单到实际送达的耗时，以 TIMESTAMPDIFF(SECOND, 下单时间, 实际送达时间) / 86400 换算为可带小数的天数。仅纳入两个时间均有记录且实际送达不早于下单的订单。每笔订单计一次，默认按下单日期选订单。
+    alias: [平均配送时长, 平均送达时长, 平均履约时长, 平均配送天数, 物流时效]
+    relevant_columns: [orders.order_id, orders.order_status, orders.order_purchase_timestamp, orders.order_delivered_customer_date]
+  - name: AVG_REVIEW_SCORE
+    description: 对已评分订单的最新有效评价分数取算术平均，每笔订单计一次。按品类统计时，一笔订单在其包含的每个品类内各计一次。默认按下单日期选订单。
+    alias: [平均评价分数, 平均评分, 平均评价分, 平均星级]
+    relevant_columns: [order_reviews.order_id, order_reviews.review_score, orders.order_id, orders.order_purchase_timestamp]
   - name: LATE_DELIVERY_RATE
     description: 实际送达自然日晚于预计送达自然日记为超期。以超期订单数除以已送达且两日期齐全的订单数，乘以 100 得到百分比。默认按下单日期选订单。
     alias: [送达超期率, 延迟率, 物流超期率]

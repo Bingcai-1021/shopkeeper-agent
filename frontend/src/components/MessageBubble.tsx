@@ -3,62 +3,115 @@
  * 组合展示用户问题、智能体回复、执行流程和结果表格
  */
 import { Bot, Copy, UserRound } from "lucide-react";
-import { ResultTable } from "./ResultTable";
+import { ResultTable, dimensionLabels, metricLabel } from "./ResultTable";
 import { StepRail } from "./StepRail";
 import { TrendChart } from "./TrendChart";
 import { cn, formatTime, toClipboardText } from "../lib/format";
-import type { ChatMessage, QueryContext } from "../types/agent";
+import type { ChatMessage, DateRange, QueryContext, QuerySort } from "../types/agent";
 
-type DisplayedCondition = Exclude<keyof QueryContext, "state_mode">;
+type DisplayedCondition = Exclude<keyof QueryContext, "state_mode" | "state_role">;
 
 const fieldLabels: Record<DisplayedCondition, string> = {
   metrics: "指标",
-  period: "下单时间",
+  period: "请求时间",
   group_by: "分组",
   customer_states: "买家州",
+  product_categories: "商品品类筛选",
+  review_score_lt: "评价筛选",
+  order_statuses: "订单状态",
   comparison: "对比",
+  sort: "排序",
+  limit: "结果行数",
   exploration: "分析目标",
 };
 
-const dimensionLabels: Record<QueryContext["group_by"][number], string> = {
-  month: "月份",
-  quarter: "季度",
-  customer_state: "买家州",
+const orderStatusLabels: Record<string, string> = {
+  approved: "已批准",
+  canceled: "已取消",
+  created: "已创建",
+  delivered: "已送达",
+  invoiced: "已开票",
+  processing: "处理中",
+  shipped: "已发货",
+  unavailable: "缺货",
 };
+
+const sortLabels: Record<QuerySort["by"], string> = {
+  value: "数值",
+  change: "变化量",
+  pct: "变化率",
+};
+
+function formatPeriod(period: DateRange) {
+  return `${period.start} 至 ${period.end}（不含结束日）`;
+}
+
+function periodsDiffer(first: DateRange, second: DateRange) {
+  return first.start !== second.start || first.end !== second.end;
+}
 
 function QueryConditions({ context, changed, pending }: {
   context: QueryContext;
   changed: ChatMessage["changed"];
   pending?: boolean;
 }) {
+  const { order_statuses: statuses, product_categories: categories, review_score_lt: scoreLimit, sort, limit } = context;
+  const stateLabel = context.state_role === "seller" ? "卖家州" : fieldLabels.customer_states;
   const conditions: Record<DisplayedCondition, string> = {
-    metrics: context.metrics.map((metric) => metric === "gmv" ? "已送达商品销售额（BRL）" : "订单数（所有状态）").join(" · "),
-    period: context.period ? `${context.period.start} 至 ${context.period.end}（不含结束日）` : "",
+    metrics: context.metrics.map((metric) => metric === "order_count" && !statuses?.length
+      ? "订单数（所有状态）"
+      : metricLabel(metric)).join(" · "),
+    period: context.period ? formatPeriod(context.period) : "",
     group_by: context.group_by.map((dimension) => dimensionLabels[dimension]).join(" · ") || "汇总",
     customer_states: context.state_mode === "exclude"
       ? `排除 ${context.customer_states.join(" · ")}`
       : context.customer_states.join(" · ") || (context.state_mode === "include" ? "无匹配州" : "所有州"),
-    comparison: context.comparison ? "去年同期" : changed?.includes("comparison") ? "仅本期" : "",
+    product_categories: categories?.join(" · ") || (changed?.includes("product_categories") ? "所有品类" : ""),
+    review_score_lt: scoreLimit == null
+      ? changed?.includes("review_score_lt") ? "不限评分" : ""
+      : `低于 ${scoreLimit} 分`,
+    order_statuses: statuses?.length
+      ? statuses.map((status) => orderStatusLabels[status] ?? status).join(" · ")
+      : changed?.includes("order_statuses") ? "所有状态" : "",
+    comparison: context.comparison === "previous_period"
+      ? "环比"
+      : context.comparison === "previous_year" ? "同比" : changed?.includes("comparison") ? "仅本期" : "",
+    sort: sort
+      ? `${metricLabel(sort.metric, false)}${sortLabels[sort.by]}${sort.direction === "asc" ? "升序" : "降序"}`
+      : changed?.includes("sort") ? "默认顺序" : "",
+    limit: limit == null ? changed?.includes("limit") ? "未指定" : "" : `前 ${limit} 行`,
     exploration: context.exploration ?? "",
   };
 
   return (
     <dl className="mt-3 flex flex-wrap gap-2 border-t border-ink/10 pt-3 text-xs">
-      {(Object.keys(conditions) as DisplayedCondition[]).filter((key) => conditions[key]).map((key) => (
-        <div key={key} className={cn("rounded border border-ink/10 px-2 py-1.5", changed?.includes(key) && "border-moss/35 bg-moss/10")}>
-          <dt className="inline text-ink/55">{fieldLabels[key]}</dt>
-          <dd className="ml-2 inline font-medium">
-            {conditions[key]}
-            {changed?.includes(key) && <span className="ml-1 text-moss">{pending ? "待确认" : "已调整"}</span>}
-          </dd>
-        </div>
-      ))}
+      {(Object.keys(conditions) as DisplayedCondition[]).filter((key) => conditions[key]).map((key) => {
+        const adjusted = changed?.includes(key) || (
+          key === "customer_states" && (changed?.includes("state_mode") || changed?.includes("state_role"))
+        );
+        return (
+          <div key={key} className={cn("rounded border border-ink/10 px-2 py-1.5", adjusted && "border-moss/35 bg-moss/10")}>
+            <dt className="inline text-ink/55">{key === "customer_states" ? stateLabel : fieldLabels[key]}</dt>
+            <dd className="ml-2 inline font-medium">
+              {conditions[key]}
+              {adjusted && <span className="ml-1 text-moss">{pending ? "待确认" : "已调整"}</span>}
+            </dd>
+          </div>
+        );
+      })}
     </dl>
   );
 }
 
 export function MessageBubble({ message }: { message: ChatMessage }) {
   const isUser = message.role === "user";
+  const actualComparison = message.comparisonPeriod ?? message.comparisonCoverage?.effective_period;
+  const requestedComparison = message.comparisonCoverage?.requested_period;
+  const actualQuery = message.timeCoverage?.effective_period ?? (actualComparison && message.context?.period);
+  const requestedQuery = message.timeCoverage?.requested_period;
+  const showActualQuery = actualQuery && (
+    actualComparison || (requestedQuery && periodsDiffer(requestedQuery, actualQuery))
+  );
 
   const copy = async () => {
     const text = message.result ? toClipboardText(message.result) : message.content;
@@ -115,9 +168,19 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
           {message.context && (
             <QueryConditions context={message.context} changed={message.changed} pending={message.contextPending} />
           )}
-          {message.comparisonPeriod && (
+          {showActualQuery && (
+            <p className="mt-2 text-xs text-ink/65">
+              实际查询时间 {formatPeriod(actualQuery)}
+            </p>
+          )}
+          {requestedComparison && actualComparison && periodsDiffer(requestedComparison, actualComparison) && (
             <p className="mt-2 text-xs text-ink/55">
-              去年同期 {message.comparisonPeriod.start} 至 {message.comparisonPeriod.end}（不含结束日）
+              请求对照期 {formatPeriod(requestedComparison)}
+            </p>
+          )}
+          {actualComparison && (
+            <p className="mt-2 text-xs text-ink/65">
+              实际对照期 {formatPeriod(actualComparison)}
             </p>
           )}
           {message.chart && <TrendChart data={message.result} spec={message.chart} />}

@@ -1,7 +1,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
@@ -9,12 +9,16 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 
 with (
     redirect_stdout(StringIO()),
-    patch.dict("os.environ", {
-        "LLM_API_KEY": "offline-test",
-        "SHOPKEEPER_MYSQL_PASSWORD": "mysql-test",
-    }),
+    patch.dict(
+        "os.environ",
+        {
+            "LLM_API_KEY": "offline-test",
+            "SHOPKEEPER_MYSQL_PASSWORD": "mysql-test",
+        },
+    ),
 ):
     from app.agent.graph import graph_builder
+    from app.repositories.mysql.dw.scoped_olist_query import ExplorationPlanMismatch
 
 
 class RecordingWarehouse:
@@ -39,7 +43,7 @@ class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.graph = graph_builder.compile(checkpointer=InMemorySaver())
 
-    async def run_from_generated_sql(self, warehouse, sql):
+    async def run_from_generated_sql(self, warehouse, sql, *, repositories=None):
         config = await self.graph.aupdate_state(
             {"configurable": {"thread_id": "sql-flow"}},
             {
@@ -49,6 +53,7 @@ class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
                 "metric_infos": [],
                 "date_info": {"date": "2025-03-15"},
                 "db_info": {"dialect": "mysql", "version": "8.0"},
+                "refresh_on_schema_error": repositories is not None,
             },
             as_node="generate_sql",
         )
@@ -57,7 +62,9 @@ class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
             RunnableLambda(lambda _: self.repaired_sql),
         ):
             await self.graph.ainvoke(
-                None, config, context={"dw_mysql_repository": warehouse}
+                None,
+                config,
+                context={"dw_mysql_repository": warehouse, **(repositories or {})},
             )
 
     async def test_valid_first_sql_is_executed(self):
@@ -70,7 +77,11 @@ class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
 
     async def test_repaired_sql_is_checked_before_execution(self):
         warehouse = RecordingWarehouse(
-            {self.original_sql: ProgrammingError(None, None, Exception(1054, "Unknown column"))}
+            {
+                self.original_sql: ProgrammingError(
+                    None, None, Exception(1054, "Unknown column")
+                )
+            }
         )
         await self.run_from_generated_sql(warehouse, self.original_sql)
         self.assertEqual(
@@ -100,3 +111,43 @@ class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
         with self.assertRaises(OperationalError):
             await self.run_from_generated_sql(warehouse, self.original_sql)
         self.assertEqual(warehouse.calls, [("validate", self.original_sql)])
+
+    async def test_schema_error_refreshes_retrieval_once_before_correction(self):
+        error = ProgrammingError(None, None, Exception(1054, "Unknown column"))
+        warehouse = RecordingWarehouse(
+            {self.original_sql: error, self.repaired_sql: error}
+        )
+        embedding = AsyncMock(return_value=[0.1])
+        columns = AsyncMock(return_value=[])
+        metrics = AsyncMock(return_value=[])
+        repositories = {
+            "embedding_client": Mock(aembed_query=embedding),
+            "column_qdrant_repository": Mock(search=columns),
+            "metric_qdrant_repository": Mock(search=metrics),
+        }
+        with self.assertRaises(ProgrammingError):
+            await self.run_from_generated_sql(
+                warehouse, self.original_sql, repositories=repositories
+            )
+        embedding.assert_awaited_once()
+        self.assertIn("Unknown column", embedding.await_args.args[0])
+        columns.assert_awaited_once()
+        metrics.assert_awaited_once()
+        self.assertEqual(
+            warehouse.calls,
+            [("validate", self.original_sql), ("validate", self.repaired_sql)],
+        )
+
+    async def test_guard_repair_is_checked_and_executes_only_the_correction(self):
+        warehouse = RecordingWarehouse(
+            {self.original_sql: ExplorationPlanMismatch("Missing metric column")}
+        )
+        await self.run_from_generated_sql(warehouse, self.original_sql)
+        self.assertEqual(
+            warehouse.calls,
+            [
+                ("validate", self.original_sql),
+                ("validate", self.repaired_sql),
+                ("execute", self.repaired_sql),
+            ],
+        )

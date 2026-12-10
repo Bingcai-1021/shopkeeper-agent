@@ -33,7 +33,9 @@ function makeId() {
 }
 
 function showOutcome(message: ChatMessage, outcome: TurnOutcome): ChatMessage {
-  const showContext = outcome.status === "ok" || outcome.status === "empty" || outcome.status === "clarification" || Boolean(outcome.chart);
+  const showExecutedRanges = outcome.status === "ok" || outcome.status === "empty"
+    || (outcome.status === "notice" && Boolean(outcome.chart));
+  const showContext = showExecutedRanges || outcome.status === "clarification";
   return {
     ...message,
     status: outcome.status === "error" || outcome.status === "interrupted" ? "error" : "done",
@@ -43,7 +45,9 @@ function showOutcome(message: ChatMessage, outcome: TurnOutcome): ChatMessage {
     contextPending: outcome.status === "clarification",
     result: outcome.data,
     resultId: outcome.result_id,
-    comparisonPeriod: outcome.comparison_period,
+    comparisonPeriod: showExecutedRanges ? outcome.comparison_period : undefined,
+    timeCoverage: showExecutedRanges ? outcome.time_coverage : undefined,
+    comparisonCoverage: showExecutedRanges ? outcome.comparison_coverage : undefined,
     chart: outcome.chart,
   };
 }

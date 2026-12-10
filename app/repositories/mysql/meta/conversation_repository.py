@@ -296,6 +296,8 @@ class ConversationRepository:
                         "message": outcome.get("message", "")[:200],
                         "result_id": outcome.get("result_id"),
                         "context": outcome.get("context"),
+                        "time_coverage": outcome.get("time_coverage"),
+                        "comparison_period": outcome.get("comparison_period"),
                         "row_count": len(rows) if isinstance(rows, list) else None,
                     }
                 )

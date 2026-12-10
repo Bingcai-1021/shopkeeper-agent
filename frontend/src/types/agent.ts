@@ -15,13 +15,55 @@ export type ErrorEvent = {
   message: string;
 };
 
+export type DateRange = { start: string; end: string };
+
+export type TimeCoverage = {
+  status: "full" | "partial" | "none" | "unspecified";
+  requested_period: DateRange | null;
+  effective_period: DateRange | null;
+};
+
+export type QueryMetric =
+  | "gmv"
+  | "order_count"
+  | "freight_amount"
+  | "avg_delivery_days"
+  | "avg_review_score"
+  | "late_delivery_rate"
+  | "paid_amount"
+  | "payment_orders"
+  | "units_sold"
+  | "aov";
+
+export type QueryDimension =
+  | "day"
+  | "week"
+  | "month"
+  | "quarter"
+  | "customer_state"
+  | "seller_state"
+  | "product_category"
+  | "payment_type";
+
+export type QuerySort = {
+  metric: QueryMetric;
+  direction: "asc" | "desc";
+  by: "value" | "change" | "pct";
+};
+
 export type QueryContext = {
-  metrics: ("gmv" | "order_count")[];
-  period: { start: string; end: string } | null;
-  group_by: ("month" | "quarter" | "customer_state")[];
+  metrics: QueryMetric[];
+  period: DateRange | null;
+  group_by: QueryDimension[];
   customer_states: string[];
   state_mode?: "include" | "exclude" | null;
-  comparison?: "previous_year" | null;
+  state_role?: "customer" | "seller";
+  product_categories?: string[];
+  review_score_lt?: number | null;
+  order_statuses?: string[];
+  comparison?: "previous_year" | "previous_period" | null;
+  sort?: QuerySort | null;
+  limit?: number | null;
   exploration?: string | null;
 };
 
@@ -37,7 +79,9 @@ export type TurnOutcome = {
   changed?: (keyof QueryContext)[];
   data?: unknown;
   result_id?: string;
-  comparison_period?: { start: string; end: string };
+  comparison_period?: DateRange;
+  time_coverage?: TimeCoverage;
+  comparison_coverage?: TimeCoverage;
   chart?: TrendChartSpec;
 };
 
@@ -79,6 +123,8 @@ export type ChatMessage = {
   changed?: (keyof QueryContext)[];
   contextPending?: boolean;
   resultId?: string;
-  comparisonPeriod?: { start: string; end: string };
+  comparisonPeriod?: DateRange;
+  timeCoverage?: TimeCoverage;
+  comparisonCoverage?: TimeCoverage;
   chart?: TrendChartSpec;
 };

@@ -80,3 +80,5 @@ class DataAgentState(TypedDict):
 
     error: str | None  # 校验通过时清除，允许修正时传给模型
     sql_repair_attempted: NotRequired[bool]
+    refresh_on_schema_error: NotRequired[bool]
+    sql_refresh_needed: NotRequired[bool]

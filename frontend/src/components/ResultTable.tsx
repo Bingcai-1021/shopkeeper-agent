@@ -3,20 +3,49 @@
  * 将后端返回的结构化数据归一化为可滚动表格
  */
 import { Database, FileJson } from "lucide-react";
+import type { QueryDimension, QueryMetric } from "../types/agent";
 
-const columnLabels: Record<string, string> = {
+export const dimensionLabels: Record<QueryDimension, string> = {
+  day: "日期",
+  week: "周",
   month: "月份",
   quarter: "季度",
   customer_state: "买家州",
-  gmv_brl: "商品销售额（BRL）",
-  gmv_brl_previous: "去年同期商品销售额（BRL）",
-  gmv_brl_change: "销售额变化（BRL）",
-  gmv_brl_yoy_pct: "销售额同比（%）",
-  order_count: "订单数",
-  order_count_previous: "去年同期订单数",
-  order_count_change: "订单数变化",
-  order_count_yoy_pct: "订单数同比（%）",
+  seller_state: "卖家州",
+  product_category: "商品品类",
+  payment_type: "支付方式",
 };
+
+const metricColumns: Record<QueryMetric, { key: string; label: string; unit?: string }> = {
+  gmv: { key: "gmv_brl", label: "已送达商品销售额", unit: "BRL" },
+  order_count: { key: "order_count", label: "订单数" },
+  freight_amount: { key: "freight_brl", label: "运费", unit: "BRL" },
+  avg_delivery_days: { key: "avg_delivery_days", label: "平均配送时长", unit: "天" },
+  avg_review_score: { key: "avg_review_score", label: "平均订单评价", unit: "分" },
+  late_delivery_rate: { key: "late_delivery_rate", label: "送达超期率", unit: "%" },
+  paid_amount: { key: "paid_brl", label: "实付金额", unit: "BRL" },
+  payment_orders: { key: "payment_orders", label: "支付订单数" },
+  units_sold: { key: "units_sold", label: "商品件数" },
+  aov: { key: "aov_brl", label: "客单价", unit: "BRL" },
+};
+
+function withUnit(label: string, unit?: string) {
+  return unit ? `${label}（${unit}）` : label;
+}
+
+export function metricLabel(metric: QueryMetric, includeUnit = true) {
+  const { label, unit } = metricColumns[metric];
+  return withUnit(label, includeUnit ? unit : undefined);
+}
+
+const columnLabels = new Map(Object.entries(dimensionLabels));
+for (const { key, label, unit } of Object.values(metricColumns)) {
+  columnLabels.set(key, withUnit(label, unit));
+  columnLabels.set(`${key}_previous`, withUnit(`对照期${label}`, unit));
+  columnLabels.set(`${key}_change`, withUnit(`${label}变化`, unit === "%" ? "百分点" : unit));
+  columnLabels.set(`${key}_yoy_pct`, `${label}同比（%）`);
+  columnLabels.set(`${key}_pop_pct`, `${label}环比（%）`);
+}
 
 function normalizeRows(data: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(data)) {
@@ -75,7 +104,7 @@ export function ResultTable({ data }: { data: unknown }) {
                   scope="col"
                   className="border-b border-ink/10 px-4 py-3 font-semibold text-ink/70"
                 >
-                  {columnLabels[column] ?? column}
+                  {columnLabels.get(column) ?? column}
                 </th>
               ))}
             </tr>

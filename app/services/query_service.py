@@ -15,6 +15,7 @@ from app.agent.context import DataAgentContext
 from app.agent.graph import graph
 from app.agent.query_context import QueryContext
 from app.agent.state import DataAgentState
+from app.core.log import logger
 from app.repositories.es.value_es_repository import ValueESRepository
 from app.repositories.mysql.dw.dw_mysql_repository import DWMySQLRepository
 from app.repositories.mysql.dw.scoped_olist_query import (
@@ -50,10 +51,19 @@ class QueryService:
         self.value_es_repository = value_es_repository
 
     def events(
-        self, query: str, warehouse: DWMySQLRepository, *, sql_instructions: str = ""
+        self,
+        query: str,
+        warehouse: DWMySQLRepository,
+        *,
+        sql_instructions: str = "",
+        refresh_on_schema_error: bool = False,
     ):
         # State 只放会被图节点读写和合并的业务数据，外部工具对象不塞进 State
-        state = DataAgentState(query=query, sql_instructions=sql_instructions)
+        state = DataAgentState(
+            query=query,
+            sql_instructions=sql_instructions,
+            refresh_on_schema_error=refresh_on_schema_error,
+        )
         # Context 保存本次图执行需要复用的外部依赖，节点通过 runtime.context 读取
         context = DataAgentContext(
             column_qdrant_repository=self.column_qdrant_repository,
@@ -71,15 +81,40 @@ class QueryService:
         if not plan.exploration:
             raise InvalidExploration("查询缺少分析目标")
         warehouse = ScopedOlistRepository(self.dw_mysql_repository.session, plan)
-        grouping = "、".join(plan.group_by) or "按任务要求"
+        grouping = (
+            "、".join(
+                (
+                    *plan.group_by,
+                    *((plan.dynamic_dimension,) if plan.dynamic_dimension else ()),
+                )
+            )
+            or "按任务要求"
+        )
+        filters = "下单日期、买家州"
+        if plan.order_statuses:
+            filters += "、订单状态"
         instructions = (
-            "日期和买家州筛选由系统统一添加，生成 SQL 时省略这两类筛选。"
+            f"{filters}筛选由系统统一添加，生成 SQL 时省略这些筛选。"
             f"结构化分组：{grouping}。"
             "输出一条以 orders 为主表的 MySQL SELECT，允许 JOIN 和聚合。"
-            "分析日期采用自然日，业务口径遵循检索结果。"
+            "分组列请同时出现在 SELECT 与 GROUP BY；按月或季度分组时同时按年份分组。"
+            "分析日期采用自然日，业务口径遵循检索结果。所有查询指标须用真实字段计算，"
+            "禁止用 NULL 占位或省略指标。不得直接连接多个订单明细表。"
+        )
+        if plan.sort:
+            instructions += f"排序指标 {plan.sort.metric} 必须作为独立列返回。"
+        if plan.limit is not None:
+            instructions += "结果条数由系统设置，生成 SQL 时省略 LIMIT。"
+        logger.info(
+            "进入 RAG 查询：{}；结构化范围：{}",
+            plan.exploration,
+            plan.model_dump(exclude={"exploration"}),
         )
         async for event in self.events(
-            plan.exploration, warehouse, sql_instructions=instructions
+            plan.exploration,
+            warehouse,
+            sql_instructions=instructions,
+            refresh_on_schema_error=True,
         ):
             if event["type"] == "result":
                 rows = event["data"]

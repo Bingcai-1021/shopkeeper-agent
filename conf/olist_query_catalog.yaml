@@ -1,0 +1,32 @@
+metrics:
+  gmv: {label: "商品销售额（BRL）", column: gmv_brl, metadata: GMV, aggregate: delivered_sum, source: merchandise_amount}
+  order_count: {label: "订单数", column: order_count, metadata: ORDER_COUNT, aggregate: count, integer: true}
+  freight_amount: {label: "运费（BRL）", column: freight_brl, metadata: FREIGHT_AMOUNT, aggregate: sum, source: freight_amount}
+  avg_delivery_days: {label: "平均配送时长（天）", column: avg_delivery_days, metadata: AVG_DELIVERY_DAYS, aggregate: delivery_days, additive: false}
+  avg_review_score: {label: "平均订单评价分", column: avg_review_score, metadata: AVG_REVIEW_SCORE, aggregate: review_score, additive: false}
+  late_delivery_rate: {label: "送达超期率（%）", column: late_delivery_rate, metadata: LATE_DELIVERY_RATE, aggregate: late_rate, additive: false}
+  paid_amount: {label: "实付金额（BRL）", column: paid_brl, metadata: PAID_AMOUNT, aggregate: sum, source: paid_amount, by_category: false}
+  payment_orders: {label: "支付订单数", column: payment_orders, metadata: PAYMENT_ORDERS, aggregate: payment_count, integer: true, by_category: false}
+  units_sold: {label: "商品件数", column: units_sold, metadata: UNITS_SOLD, aggregate: delivered_sum, source: item_count, integer: true}
+  aov: {label: "客单价（BRL）", column: aov_brl, metadata: AOV, aggregate: delivered_average, source: merchandise_amount, additive: false, by_category: false}
+
+dimensions:
+  day: 日期
+  week: 周
+  month: 月份
+  quarter: 季度
+  customer_state: 买家州
+  product_category: 商品品类
+  seller_state: 卖家州
+  payment_type: 支付方式
+
+dynamic_dimensions:
+  seller_id:
+    label: 卖家ID
+    patterns: ['卖家\s*ID', '卖家编号', '(?:各个?|每个)卖家(?!州|城市|所在州|所在城市|地区)', '(?:\d+|[一二两三四五六七八九十]+)\s*(?:个|名|位)?\s*卖家(?!州|城市|所在州|所在城市|地区)']
+  customer_city:
+    label: 买家城市
+    patterns: ['(?:按|各|每个)买家(?:所在)?城市']
+  seller_city:
+    label: 卖家城市
+    patterns: ['(?:按|各|每个)卖家(?:所在)?城市']

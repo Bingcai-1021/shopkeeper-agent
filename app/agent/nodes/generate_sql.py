@@ -33,6 +33,18 @@ async def generate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
         query = state["query"]
         if instructions := state.get("sql_instructions"):
             query = f"{query}\n{instructions}"
+        logger.info(
+            "SQL 生成问题：{}\n匹配字段：{}；指标：{}；取值命中字段：{}",
+            query,
+            {
+                table["name"]: [column["name"] for column in table["columns"]]
+                for table in table_infos
+            },
+            [metric["name"] for metric in metric_infos],
+            sorted(
+                {value.column_id for value in state.get("retrieved_value_infos", [])}
+            ),
+        )
 
         prompt = PromptTemplate(
             template=load_prompt("generate_sql"),

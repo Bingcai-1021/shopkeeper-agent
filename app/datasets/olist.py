@@ -1,7 +1,7 @@
-"""Load the Olist CSV snapshot and expose order-level financials."""
+"""Load the Olist CSV snapshot and expose order-level financials and reviews."""
 
 from csv import DictReader
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from io import TextIOWrapper
 from itertools import batched
@@ -9,6 +9,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from sqlalchemy import (
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -17,6 +18,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
+    select,
     text,
 )
 from sqlalchemy.engine import Connection
@@ -87,6 +89,15 @@ order_payments = Table(
     Column("payment_installments", Integer),
     Column("payment_value", Numeric(12, 2), nullable=False),
 )
+order_reviews = Table(
+    "order_reviews",
+    metadata,
+    Column("order_id", ForeignKey(orders.c.order_id), primary_key=True),
+    Column("review_score", Integer, nullable=False),
+    CheckConstraint("review_score BETWEEN 1 AND 5", name="ck_order_reviews_score"),
+)
+
+REVIEW_SOURCE = "olist_order_reviews_dataset.csv"
 
 ORDER_FINANCIALS = """
 SELECT o.order_id,
@@ -152,13 +163,94 @@ def _rows(archive: ZipFile, table: Table, translations: dict[str, str]):
             yield record
 
 
-def import_snapshot(connection: Connection, archive_path: Path) -> dict[str, int]:
-    """Replace the six tables in one transaction after creating the schema objects."""
-    dialect = connection.dialect.name
-    if dialect == "mysql" and connection.engine.url.database != OLIST_WAREHOUSE:
+def _review_timestamp(value: str | None) -> datetime:
+    if not value:
+        return datetime.min
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return datetime.min
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone(UTC).replace(tzinfo=None)
+    return timestamp
+
+
+def _review_rows(archive: ZipFile) -> list[dict[str, str | int]]:
+    if REVIEW_SOURCE not in archive.namelist():
+        raise ValueError(f"Olist ZIP 缺少文件：{REVIEW_SOURCE}")
+
+    latest: dict[str, tuple[datetime, datetime, str, int]] = {}
+    with archive.open(REVIEW_SOURCE) as csv_file:
+        reader = DictReader(TextIOWrapper(csv_file, encoding="utf-8-sig", newline=""))
+        if missing := {"order_id", "review_score"}.difference(reader.fieldnames or ()):
+            raise ValueError(
+                f"{REVIEW_SOURCE} 缺少必需字段：{', '.join(sorted(missing))}"
+            )
+        for raw in reader:
+            order_id = (raw["order_id"] or "").strip()
+            try:
+                score = int(raw["review_score"] or "")
+            except ValueError:
+                continue
+            if not order_id or not 1 <= score <= 5:
+                continue
+            rank = (
+                _review_timestamp(raw.get("review_answer_timestamp")),
+                _review_timestamp(raw.get("review_creation_date")),
+                raw.get("review_id") or "",
+                score,
+            )
+            if order_id not in latest or rank > latest[order_id]:
+                latest[order_id] = rank
+
+    if not latest:
+        raise ValueError(f"Olist 快照中的 {order_reviews.name} 表缺少有效评分")
+    return [
+        {"order_id": order_id, "review_score": rank[-1]}
+        for order_id, rank in latest.items()
+    ]
+
+
+def _validate_target(connection: Connection) -> None:
+    if (
+        connection.dialect.name == "mysql"
+        and connection.engine.url.database != OLIST_WAREHOUSE
+    ):
         raise ValueError(f"Olist 导入的目标必须是 {OLIST_WAREHOUSE}")
 
-    tables = (customers, products, sellers, orders, order_items, order_payments)
+
+def import_reviews(connection: Connection, archive_path: Path) -> dict[str, int]:
+    """Add ratings to an existing warehouse without replacing any rows."""
+    _validate_target(connection)
+    with ZipFile(archive_path) as archive:
+        rows = _review_rows(archive)
+
+    with connection.begin():
+        order_reviews.create(connection, checkfirst=True)
+
+    count = 0
+    with connection.begin():
+        existing = set(connection.scalars(select(order_reviews.c.order_id)))
+        missing = (row for row in rows if row["order_id"] not in existing)
+        for batch in batched(missing, 1000):
+            connection.execute(order_reviews.insert(), list(batch))
+            count += len(batch)
+    return {order_reviews.name: count}
+
+
+def import_snapshot(connection: Connection, archive_path: Path) -> dict[str, int]:
+    """Replace the seven tables in one transaction after creating the schema objects."""
+    _validate_target(connection)
+
+    tables = (
+        customers,
+        products,
+        sellers,
+        orders,
+        order_items,
+        order_payments,
+        order_reviews,
+    )
     with ZipFile(archive_path) as archive:
         expected_files = {f"olist_{table.name}_dataset.csv" for table in tables}
         expected_files.add("product_category_name_translation.csv")
@@ -173,12 +265,13 @@ def import_snapshot(connection: Connection, archive_path: Path) -> dict[str, int
                 row["product_category_name"]: row["product_category_name_english"]
                 for row in reader
             }
+        reviews = _review_rows(archive)
 
         with connection.begin():
             metadata.create_all(connection)
             view_prefix = (
                 "CREATE OR REPLACE VIEW"
-                if dialect == "mysql"
+                if connection.dialect.name == "mysql"
                 else "CREATE VIEW IF NOT EXISTS"
             )
             connection.execute(
@@ -191,7 +284,12 @@ def import_snapshot(connection: Connection, archive_path: Path) -> dict[str, int
                 connection.execute(table.delete())
             for table in tables:
                 counts[table.name] = 0
-                for batch in batched(_rows(archive, table, translations), 1000):
+                rows = (
+                    reviews
+                    if table is order_reviews
+                    else _rows(archive, table, translations)
+                )
+                for batch in batched(rows, 1000):
                     connection.execute(table.insert(), list(batch))
                     counts[table.name] += len(batch)
                 if not counts[table.name]:
