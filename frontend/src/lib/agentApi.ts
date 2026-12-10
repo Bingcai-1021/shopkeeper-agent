@@ -2,7 +2,7 @@
  * 智能体接口客户端
  * 封装后端 /api/query SSE 流式接口请求与事件解析逻辑
  */
-import type { AgentEvent } from "../types/agent";
+import type { AgentEvent, Conversation } from "../types/agent";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, "") ?? "";
 
@@ -11,20 +11,59 @@ type QueryOptions = {
   onEvent: (event: AgentEvent) => void;
 };
 
-export async function streamQuery(query: string, options: QueryOptions) {
-  const response = await fetch(`${API_BASE_URL}/api/query`, {
+export class AgentHttpError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+async function request(path: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    credentials: path.startsWith("/api/conversations") ? "include" : "same-origin",
+    ...init,
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new AgentHttpError(
+      response.status,
+      typeof body?.detail === "string" ? body.detail : `接口请求失败（HTTP ${response.status}）`,
+    );
+  }
+  return response;
+}
+
+export async function createConversation(signal: AbortSignal): Promise<Conversation> {
+  const response = await request("/api/conversations", { method: "POST", signal });
+  return response.json();
+}
+
+export async function getConversation(id: string, signal?: AbortSignal): Promise<Conversation> {
+  const response = await request(`/api/conversations/${encodeURIComponent(id)}`, { signal });
+  return response.json();
+}
+
+export function streamQuery(query: string, options: QueryOptions) {
+  return streamEvents("/api/query", { query }, options);
+}
+
+export function streamTurn(conversation: Conversation, query: string, requestId: string, options: QueryOptions) {
+  return streamEvents(`/api/conversations/${encodeURIComponent(conversation.id)}/turns`, {
+    query,
+    client_request_id: requestId,
+    expected_revision: conversation.revision,
+  }, options);
+}
+
+async function streamEvents(path: string, payload: object, options: QueryOptions) {
+  const response = await request(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
     },
-    body: JSON.stringify({ query }),
+    body: JSON.stringify(payload),
     signal: options.signal,
   });
-
-  if (!response.ok) {
-    throw new Error(`接口请求失败：HTTP ${response.status}`);
-  }
 
   if (!response.body) {
     throw new Error("浏览器未返回可读取的流式响应。");

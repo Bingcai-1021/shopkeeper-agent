@@ -6,7 +6,41 @@ import { Bot, Copy, UserRound } from "lucide-react";
 import { ResultTable } from "./ResultTable";
 import { StepRail } from "./StepRail";
 import { cn, formatTime, toClipboardText } from "../lib/format";
-import type { ChatMessage } from "../types/agent";
+import type { ChatMessage, QueryContext } from "../types/agent";
+
+const fieldLabels: Record<keyof QueryContext, string> = {
+  metrics: "指标",
+  period: "下单时间",
+  group_by: "分组",
+  customer_states: "买家州",
+};
+
+function QueryConditions({ context, changed, pending }: {
+  context: QueryContext;
+  changed: ChatMessage["changed"];
+  pending?: boolean;
+}) {
+  const conditions: Record<keyof QueryContext, string> = {
+    metrics: context.metrics.map((metric) => metric === "gmv" ? "已送达商品销售额（BRL）" : "订单数（所有状态）").join(" · "),
+    period: context.period ? `${context.period.start} 至 ${context.period.end}（不含结束日）` : "",
+    group_by: context.group_by.map((dimension) => dimension === "month" ? "月份" : "买家州").join(" · ") || "汇总",
+    customer_states: context.customer_states.join(" · ") || "所有州",
+  };
+
+  return (
+    <dl className="mt-3 flex flex-wrap gap-2 border-t border-ink/10 pt-3 text-xs">
+      {(Object.keys(conditions) as (keyof QueryContext)[]).filter((key) => conditions[key]).map((key) => (
+        <div key={key} className={cn("rounded border border-ink/10 px-2 py-1.5", changed?.includes(key) && "border-moss/35 bg-moss/10")}>
+          <dt className="inline text-ink/55">{fieldLabels[key]}</dt>
+          <dd className="ml-2 inline font-medium">
+            {conditions[key]}
+            {changed?.includes(key) && <span className="ml-1 text-moss">{pending ? "待确认" : "已调整"}</span>}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 export function MessageBubble({ message }: { message: ChatMessage }) {
   const isUser = message.role === "user";
@@ -54,8 +88,20 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
             </div>
           )}
 
-          {!isUser && <StepRail steps={message.steps} />}
+          {!isUser && message.steps?.some((step) => step.step === "理解本轮追问") ? (
+            <ul className="mt-3 flex flex-wrap gap-2 text-xs text-ink/55">
+              {message.steps.map((step) => (
+                <li key={step.step} className="rounded border border-ink/10 px-2 py-1">
+                  {step.step} · {step.status === "success" ? "完成" : step.status === "error" ? "失败" : "进行中"}
+                </li>
+              ))}
+            </ul>
+          ) : !isUser && <StepRail steps={message.steps} />}
+          {message.context && (
+            <QueryConditions context={message.context} changed={message.changed} pending={message.contextPending} />
+          )}
           {!isUser && message.result !== undefined && <ResultTable data={message.result} />}
+          {message.resultId && <p className="mt-2 break-all text-xs text-ink/55">结果编号 {message.resultId}</p>}
 
           <div
             className={cn(

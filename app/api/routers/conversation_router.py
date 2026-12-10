@@ -1,0 +1,168 @@
+"""Conversation endpoints. Every read or write is scoped to the browser owner."""
+
+import asyncio
+import hashlib
+import json
+import secrets
+from datetime import date
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.responses import StreamingResponse
+
+from app.agent.conversation_graph import Resolver, conversation_graph, interpret_query
+from app.api.dependencies import get_dw_session
+from app.clients.mysql_client_manager import meta_mysql_client_manager
+from app.core.log import logger
+from app.repositories.mysql.meta.conversation_repository import (
+    ConversationConflict,
+    ConversationNotFound,
+    ConversationRepository,
+)
+
+conversation_router = APIRouter(prefix="/api/conversations")
+OWNER_COOKIE = "shopkeeper_conversation_owner"
+
+
+class TurnRequest(BaseModel):
+    query: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+    ]
+    client_request_id: UUID
+    expected_revision: int = Field(ge=0)
+
+
+def get_conversation_repository() -> ConversationRepository:
+    return ConversationRepository(meta_mysql_client_manager.session_factory)
+
+
+def get_turn_resolver() -> Resolver:
+    return interpret_query
+
+
+Repository = Annotated[ConversationRepository, Depends(get_conversation_repository)]
+
+
+def owner_for(token: str | None) -> str:
+    if not token:
+        raise HTTPException(status_code=404, detail="会话不存在。")
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def sse(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+@conversation_router.post("", status_code=201)
+async def create_conversation(
+    request: Request, response: Response, repository: Repository
+):
+    token = request.cookies.get(OWNER_COOKIE) or secrets.token_urlsafe(32)
+    conversation_id = await repository.create(owner_for(token))
+    response.set_cookie(
+        OWNER_COOKIE,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        max_age=30 * 86400,
+    )
+    return {"id": conversation_id, "revision": 0, "turns": []}
+
+
+@conversation_router.get("/{conversation_id}")
+async def get_conversation(
+    conversation_id: UUID, request: Request, repository: Repository
+):
+    try:
+        return await repository.history(
+            str(conversation_id), owner_for(request.cookies.get(OWNER_COOKIE))
+        )
+    except ConversationNotFound as error:
+        raise HTTPException(status_code=404, detail="会话不存在。") from error
+
+
+@conversation_router.post("/{conversation_id}/turns")
+async def submit_turn(
+    conversation_id: UUID,
+    payload: TurnRequest,
+    request: Request,
+    repository: Repository,
+    warehouse: Annotated[AsyncSession, Depends(get_dw_session)],
+    resolver: Annotated[Resolver, Depends(get_turn_resolver)],
+):
+    owner = owner_for(request.cookies.get(OWNER_COOKIE))
+    conversation_key = str(conversation_id)
+    try:
+        claimed = await repository.claim(
+            conversation_key,
+            owner,
+            str(payload.client_request_id),
+            payload.expected_revision,
+            payload.query,
+        )
+    except ConversationNotFound as error:
+        raise HTTPException(status_code=404, detail="会话不存在。") from error
+    except ConversationConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+    async def stream():
+        outcome, revision = claimed.outcome, claimed.revision
+        if outcome is None:
+            try:
+                async with asyncio.timeout(60):
+                    async for mode, data in conversation_graph.astream(
+                        {
+                            "query": payload.query,
+                            "previous": claimed.context,
+                            "is_pending": claimed.is_pending,
+                            "as_of": date.today(),
+                        },
+                        context={"warehouse": warehouse, "resolver": resolver},
+                        stream_mode=["values", "custom"],
+                    ):
+                        if mode == "custom":
+                            yield sse(data)
+                        else:
+                            outcome = data.get("outcome", outcome)
+            except asyncio.CancelledError:
+                # A disconnect can cancel the stream. The lease also allows retry after process loss.
+                await asyncio.shield(
+                    repository.finish(
+                        conversation_key,
+                        owner,
+                        claimed.turn_id,
+                        {"status": "interrupted", "message": "查询已中断。"},
+                    )
+                )
+                raise
+            except Exception as error:
+                logger.error(
+                    "Turn {} failed: {}", claimed.turn_id, type(error).__name__
+                )
+                outcome = {
+                    "status": "error",
+                    "message": "本轮查询失败，可保留原条件重试。",
+                }
+
+            outcome = outcome or {"status": "error", "message": "本轮没有返回结果。"}
+            try:
+                revision = await repository.finish(
+                    conversation_key, owner, claimed.turn_id, outcome
+                )
+            except ConversationConflict as error:
+                yield sse({"type": "error", "message": str(error)})
+                return
+        yield sse(
+            {
+                "type": "turn_result",
+                "turn_id": claimed.turn_id,
+                "revision": revision,
+                "outcome": outcome,
+            }
+        )
+
+    return StreamingResponse(stream(), media_type="text/event-stream")

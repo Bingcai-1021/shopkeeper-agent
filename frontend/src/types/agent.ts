@@ -20,7 +20,34 @@ export type ErrorEvent = {
   message: string;
 };
 
-export type AgentEvent = ProgressEvent | ResultEvent | ErrorEvent;
+export type QueryContext = {
+  metrics: ("gmv" | "order_count")[];
+  period: { start: string; end: string } | null;
+  group_by: ("month" | "customer_state")[];
+  customer_states: string[];
+};
+
+export type TurnOutcome = {
+  status: "ok" | "empty" | "clarification" | "outside_coverage" | "unsupported" | "error" | "interrupted";
+  message: string;
+  context?: QueryContext;
+  changed?: (keyof QueryContext)[];
+  data?: unknown;
+  result_id?: string;
+};
+
+export type Conversation = {
+  id: string;
+  revision: number;
+  turns: { id: string; query: string; created_at: string; outcome: TurnOutcome }[];
+};
+
+export type AgentEvent = ProgressEvent | ResultEvent | ErrorEvent | {
+  type: "turn_result";
+  turn_id: string;
+  revision: number;
+  outcome: TurnOutcome;
+};
 
 export type StepState = {
   step: string;
@@ -37,4 +64,8 @@ export type ChatMessage = {
   steps?: StepState[];
   result?: unknown;
   error?: string;
+  context?: QueryContext;
+  changed?: (keyof QueryContext)[];
+  contextPending?: boolean;
+  resultId?: string;
 };
