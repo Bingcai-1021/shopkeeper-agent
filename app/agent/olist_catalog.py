@@ -31,6 +31,7 @@ def _load(name: str) -> dict:
 _catalog = _load("olist_query_catalog.yaml")
 METRICS = {key: MetricDefinition(**entry) for key, entry in _catalog["metrics"].items()}
 DIMENSIONS = _catalog["dimensions"]
+PAYMENT_TYPES = _catalog["payment_types"]
 DYNAMIC_DIMENSIONS = _catalog.get("dynamic_dimensions", {})
 _business_definitions = {
     item["name"]: {"definition": item["description"], "aliases": item.get("alias", [])}
@@ -50,8 +51,15 @@ def dimension_key(key: str) -> str:
     return key
 
 
+def payment_type_key(key: str) -> str:
+    if key not in PAYMENT_TYPES:
+        raise ValueError(f"未知支付方式 {key}")
+    return key
+
+
 Metric = Annotated[str, AfterValidator(metric_key)]
 Dimension = Annotated[str, AfterValidator(dimension_key)]
+PaymentType = Annotated[str, AfterValidator(payment_type_key)]
 
 
 def prompt_catalog() -> dict:
@@ -65,6 +73,7 @@ def prompt_catalog() -> dict:
             for key, item in METRICS.items()
         },
         "dimensions": DIMENSIONS,
+        "payment_types": PAYMENT_TYPES,
         "dynamic_dimensions": {
             key: entry["label"] for key, entry in DYNAMIC_DIMENSIONS.items()
         },

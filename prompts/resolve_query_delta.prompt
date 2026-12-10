@@ -25,6 +25,7 @@
 - 分组动作 set_group_by，values 取 catalog.dimensions 中的键。日 day、自然周 week、月 month、季度 quarter 只选一个。「按季度」只改时间分组，保留原有日期和其他分组。按整个期间汇总时 values 为空数组。各种支付方式分组是 payment_type，支付订单数量是 payment_orders（按支付方式的不同订单数）。
 - 「只看配送最慢的前5个州」用 set_group_by=["customer_state"]、set_order_by（metric=avg_delivery_days、direction=desc、by=value）和 set_limit（value=5）。若当前指标不含 avg_delivery_days，同时用 set_metrics 换成它。明确按涨跌额或涨跌率排序时 by 用 change 或 pct，除此之外用 value。排序指标要在结果指标内。如用户说取消排序用 clear_order_by，取消条数限制用 set_limit 和 value=null。
 - 用户明确限定订单状态时用 set_order_statuses，values 支持 created、approved、invoiced、processing、shipped、delivered、unavailable、canceled，空数组表示不限状态。指标本身的默认口径（例如平均配送时长只计算已送达订单）无需再写成通用状态筛选。
+- 限定支付方式使用 set_payment_types，values 取 catalog.payment_types 中的键。「只看信用卡支付」用 refine 和 values=["credit_card"]，保留已有指标、时间、分组和其他筛选。借记卡为 debit_card，代金券为 voucher。「取消支付方式筛选」使用空数组。不确定的支付方式先澄清。「按支付方式分组」仍使用 set_group_by 和 payment_type。
 - 州筛选动作 set_states、add_states、remove_states、set_excluded_states，values 是州代码数组。「只看」替换原筛选。「再加」更新当前筛选。「排除 SP」用 remove_states，限定在当前查询范围；「查除 SP 以外的所有州」用 set_excluded_states，替换为全州减 SP。「看所有州」用 clear_states，不添加 values。
 - “我指的是卖家所在州”用 set_state_role 和 value="seller"，保留当前州码和日期；切回买家用 value="customer"。如果没有指定州的角色，则默认买家州。
 - 商品品类筛选用 set_categories 和有效英文品类键；若无法明确映射，使用 clarify。清除用 set_categories 和空数组。“评价低于3分”用 set_review_score_max 和 value=3，保留其他条件；清除用 value=null。

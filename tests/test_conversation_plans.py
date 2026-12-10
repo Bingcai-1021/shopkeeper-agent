@@ -11,6 +11,7 @@ from app.datasets.olist import (
     customers,
     metadata,
     order_items,
+    order_payments,
     orders,
     products,
     sellers,
@@ -50,6 +51,32 @@ class ConversationPlanTests(TestCase):
             refined.context,
         )
         self.assertEqual(cleared.context, self.previous)
+
+    def test_payment_filter_refines_preserves_and_clears_query_context(self):
+        previous = self.previous.model_copy(
+            update={"metrics": ("paid_amount",), "group_by": ("month", "payment_type")}
+        )
+        refined = self.resolve(
+            {
+                "intent": "refine",
+                "changes": [{"op": "set_payment_types", "values": ["credit_card"]}],
+            },
+            previous,
+        )
+        self.assertEqual(refined.status, "ready")
+        self.assertEqual(refined.changed, ("payment_types",))
+        self.assertEqual(
+            refined.context,
+            previous.model_copy(update={"payment_types": ("credit_card",)}),
+        )
+        cleared = self.resolve(
+            {
+                "intent": "refine",
+                "changes": [{"op": "set_payment_types", "values": []}],
+            },
+            refined.context,
+        )
+        self.assertEqual(cleared.context, previous)
 
     def test_clarification_draft_keeps_requested_region(self):
         first = self.resolve(
@@ -302,5 +329,62 @@ class ConversationPlanTests(TestCase):
                 row = connection.execute(compile_query(plan.context)).mappings().one()
                 self.assertEqual(row["gmv_brl"], Decimal("26.00"))
                 self.assertEqual(row["order_count"], 2)
+                connection.execute(
+                    order_payments.insert(),
+                    [
+                        {
+                            "order_id": order,
+                            "payment_sequential": seq,
+                            "payment_type": method,
+                            "payment_value": Decimal(value),
+                        }
+                        for order, seq, method, value in (
+                            ("delivered", 1, "credit_card", "25"),
+                            ("delivered", 2, "credit_card", "15"),
+                            ("delivered", 3, "voucher", "60"),
+                            ("other", 1, "debit_card", "50"),
+                        )
+                    ],
+                )
+                for group_by in (("month",), ("payment_type",)):
+                    with self.subTest(group_by=group_by):
+                        filtered = self.resolve(
+                            {
+                                "intent": "refine",
+                                "changes": [
+                                    {
+                                        "op": "set_payment_types",
+                                        "values": ["credit_card"],
+                                    },
+                                ],
+                            },
+                            self.previous.model_copy(
+                                update={
+                                    "metrics": (
+                                        "paid_amount",
+                                        "payment_orders",
+                                        "order_count",
+                                    ),
+                                    "group_by": group_by,
+                                }
+                            ),
+                        )
+                        self.assertEqual(filtered.status, "ready")
+                        row = (
+                            connection.execute(compile_query(filtered.context))
+                            .mappings()
+                            .one()
+                        )
+                        self.assertEqual(row["paid_brl"], Decimal("40"))
+                        self.assertEqual(row["payment_orders"], 1)
+                        self.assertEqual(row["order_count"], 1)
+                        if group_by == ("payment_type",):
+                            self.assertEqual(row["payment_type"], "credit_card")
+
+                matching_gmv = self.previous.model_copy(
+                    update={"payment_types": ("credit_card",)}
+                )
+                row = connection.execute(compile_query(matching_gmv)).mappings().one()
+                self.assertEqual(row["gmv_brl"], Decimal("26.00"))
         finally:
             engine.dispose()

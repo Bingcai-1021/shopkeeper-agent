@@ -10,8 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from app.agent.olist_catalog import (
     DYNAMIC_DIMENSIONS,
     METRICS,
+    PAYMENT_TYPES,
     Dimension,
     Metric,
+    PaymentType,
     requested_dynamic_dimension,
 )
 
@@ -65,6 +67,7 @@ ContextField = Literal[
     "group_by",
     "customer_states",
     "order_statuses",
+    "payment_types",
     "comparison",
     "exploration",
     "sort",
@@ -166,6 +169,7 @@ class QueryContext(QueryModel):
     product_categories: tuple[Category, ...] = ()
     review_score_lt: int | None = Field(default=None, ge=1, le=6)
     order_statuses: tuple[OrderStatus, ...] = ()
+    payment_types: tuple[PaymentType, ...] = ()
     comparison: ComparisonKind | None = None
     exploration: str | None = Field(default=None, min_length=1, max_length=400)
     dynamic_dimension: str | None = None
@@ -212,6 +216,11 @@ class ClearStates(QueryModel):
 class SetOrderStatuses(QueryModel):
     op: Literal["set_order_statuses"]
     values: tuple[OrderStatus, ...] = Field(max_length=8)
+
+
+class SetPaymentTypes(QueryModel):
+    op: Literal["set_payment_types"]
+    values: tuple[PaymentType, ...] = Field(max_length=len(PAYMENT_TYPES))
 
 
 class SetStateRole(QueryModel):
@@ -293,6 +302,7 @@ class QueryDelta(QueryModel):
             | StatesChange
             | ClearStates
             | SetOrderStatuses
+            | SetPaymentTypes
             | SetStateRole
             | SetCategories
             | SetReviewScoreMax
@@ -491,6 +501,8 @@ def resolve_query(
                 revised["review_score_lt"] = change.value
             case "set_order_statuses":
                 revised["order_statuses"] = tuple(dict.fromkeys(change.values))
+            case "set_payment_types":
+                revised["payment_types"] = tuple(dict.fromkeys(change.values))
             case "set_order_by":
                 revised["sort"] = change.model_dump(exclude={"op"})
             case "clear_order_by":
@@ -527,6 +539,7 @@ def resolve_query(
             "product_categories",
             "review_score_lt",
             "order_statuses",
+            "payment_types",
             "comparison",
             "exploration",
             "dynamic_dimension",
@@ -570,6 +583,15 @@ def resolve_query(
             changed=changed,
             time_coverage=coverage,
             message=message,
+        )
+
+    if context.exploration and context.payment_types:
+        return ResolvedQuery(
+            status="unsupported",
+            context=previous,
+            changed=(),
+            time_coverage=measure_coverage(previous.period),
+            message="支付方式筛选暂适用于标准问数。可以按时间或买家州统计指定支付方式的支付金额和订单数。",
         )
 
     sliced_items = bool(

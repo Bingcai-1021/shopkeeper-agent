@@ -19,6 +19,12 @@ dimensions:
   product_category: 商品品类
   seller_state: 卖家州
   payment_type: 支付方式
+payment_types:
+  credit_card: 信用卡
+  debit_card: 借记卡
+  boleto: 巴西银行缴款单
+  voucher: 代金券
+  not_defined: 未定义
 
 dynamic_dimensions:
   seller_id:

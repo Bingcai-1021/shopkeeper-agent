@@ -8,6 +8,7 @@
 
 ```powershell
 cd 'E:\Agent Study\shopkeeper-agent'
+. .\Use-ProjectRuntime.ps1
 $docker = 'C:\Users\Administrator\AppData\Local\Programs\DockerDesktop\resources\bin\docker.exe'
 & $docker compose --env-file .\.env -f .\docker\docker-compose.yaml up -d elasticsearch qdrant embedding
 & $docker compose --env-file .\.env -f .\docker\docker-compose.yaml ps
@@ -34,9 +35,15 @@ $docker = 'C:\Users\Administrator\AppData\Local\Programs\DockerDesktop\resources
 新开一个 PowerShell 窗口，运行：
 
 ```powershell
-cd 'E:\Agent Study\shopkeeper-agent\frontend'
+cd 'E:\Agent Study\shopkeeper-agent'
+. .\Use-ProjectRuntime.ps1
+cd .\frontend
 $env:VITE_DEV_PROXY_TARGET = 'http://127.0.0.1:8001'
 node .\node_modules\vite\bin\vite.js --host 127.0.0.1
 ```
 
 保持前端窗口打开，访问 [问数页面](http://127.0.0.1:5173)。
+
+在新 PowerShell 窗口安装依赖或运行测试时，也先从项目根目录执行 `. .\Use-ProjectRuntime.ps1`。脚本使用项目所在盘上的用户级临时和缓存目录，未设置时使用项目下的 `.runtime`。如果 PowerShell 的脚本执行策略限制运行，新终端可以直接继承已配置到 E 盘的 Windows 用户环境变量。
+
+Docker 镜像、容器和卷由 Docker Desktop 单独管理，磁盘设置位于 **Settings → Resources → Advanced → Disk image location**。

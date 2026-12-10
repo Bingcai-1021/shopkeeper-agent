@@ -120,16 +120,17 @@ def sliced_financials(context):
     )
 
 
-def payment_financials(by_type):
+def payment_financials(by_type, payment_types):
     groups = [order_payments.c.payment_type] if by_type else []
-    return (
-        select(
-            order_payments.c.order_id,
-            *groups,
-            func.sum(order_payments.c.payment_value).label("paid_amount"),
-        )
-        .group_by(order_payments.c.order_id, *groups)
-        .subquery("payment_orders")
+    statement = select(
+        order_payments.c.order_id,
+        *groups,
+        func.sum(order_payments.c.payment_value).label("paid_amount"),
+    )
+    if payment_types:
+        statement = statement.where(order_payments.c.payment_type.in_(payment_types))
+    return statement.group_by(order_payments.c.order_id, *groups).subquery(
+        "payment_orders"
     )
 
 
@@ -191,19 +192,24 @@ def compile_query(context: QueryContext):
         or context.product_categories
         or (context.state_role == "seller" and context.state_mode)
     )
-    if by_payment_type:
-        financials = payment_financials(by_type=True)
-        source = source.join(financials, orders.c.order_id == financials.c.order_id)
-    elif on_items:
+    paid = None
+    if by_payment_type or context.payment_types or "payment_orders" in context.metrics:
+        paid = payment_financials(by_payment_type, context.payment_types)
+        source = source.join(
+            paid,
+            orders.c.order_id == paid.c.order_id,
+            isouter=not (by_payment_type or context.payment_types),
+        )
+    if on_items:
         financials = sliced_financials(context)
         source = source.join(financials, orders.c.order_id == financials.c.order_id)
     else:
         financials = order_financials
-        if any(definition.source for definition in definitions):
+        if any(
+            definition.source and (key != "paid_amount" or paid is None)
+            for key, definition in zip(context.metrics, definitions, strict=True)
+        ):
             source = source.join(financials, orders.c.order_id == financials.c.order_id)
-        if "payment_orders" in context.metrics:
-            paid = payment_financials(by_type=False)
-            source = source.outerjoin(paid, orders.c.order_id == paid.c.order_id)
     if context.review_score_lt is not None or any(
         definition.aggregate == "review_score" for definition in definitions
     ):
@@ -240,13 +246,17 @@ def compile_query(context: QueryContext):
             )
         elif dimension == "customer_state":
             groups.append(customers.c.customer_state)
-        elif dimension in ("product_category", "seller_state", "payment_type"):
+        elif dimension == "payment_type":
+            groups.append(paid.c.payment_type)
+        elif dimension in ("product_category", "seller_state"):
             groups.append(financials.c[dimension])
 
     measures = {
         key: metric_value(
             definition,
-            paid if key == "payment_orders" and not by_payment_type else financials,
+            paid
+            if paid is not None and key in ("paid_amount", "payment_orders")
+            else financials,
             delivered,
         ).label(definition.column)
         for key, definition in zip(context.metrics, definitions, strict=True)

@@ -61,6 +61,7 @@ export type QueryContext = {
   product_categories?: string[];
   review_score_lt?: number | null;
   order_statuses?: string[];
+  payment_types?: string[];
   comparison?: "previous_year" | "previous_period" | null;
   sort?: QuerySort | null;
   limit?: number | null;

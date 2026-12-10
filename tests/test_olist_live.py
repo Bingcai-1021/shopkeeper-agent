@@ -67,6 +67,32 @@ class OlistLiveTests(IsolatedAsyncioTestCase):
         async with self.sessions() as session:
             return (await session.execute(text(statement), params)).mappings().all()
 
+    async def test_payment_type_filter_keeps_original_query(self):
+        first = await self.ask("查询2018年上半年各支付方式的支付金额和支付订单数量。")
+        filtered = await self.ask("只看信用卡支付。")
+        context = filtered["context"]
+        self.assertEqual(context["payment_types"], ["credit_card"])
+        self.assertEqual(context["group_by"], ["payment_type"])
+        self.assertEqual(context["group_by"], first["context"]["group_by"])
+        self.assertEqual(context["period"], first["context"]["period"])
+        self.assertCountEqual(context["metrics"], ["paid_amount", "payment_orders"])
+        self.assertEqual(context["metrics"], first["context"]["metrics"])
+        amounts = await self.sql("""
+            SELECT SUM(p.payment_value) AS paid_brl,
+                   COUNT(DISTINCT p.order_id) AS payment_orders
+            FROM order_payments p JOIN orders o USING (order_id)
+            WHERE p.payment_type = 'credit_card'
+              AND o.order_purchase_timestamp >= '2018-01-01'
+              AND o.order_purchase_timestamp < '2018-07-01'
+            """)
+        (row,) = filtered["data"]
+        self.assertEqual(row["payment_type"], "credit_card")
+        self.assertEqual(Decimal(str(row["paid_brl"])), amounts[0]["paid_brl"])
+        self.assertEqual(row["payment_orders"], amounts[0]["payment_orders"])
+        cleared = await self.ask("取消支付方式筛选。")
+        self.assertEqual(cleared["context"]["payment_types"], [])
+        self.assertEqual(cleared["data"], first["data"])
+
     async def test_multiturn_ranking_metric_switch_and_comparison(self):
         first = await self.ask("查询2018年各州的平均配送时长。")
         self.assertEqual(first["context"]["metrics"], ["avg_delivery_days"])

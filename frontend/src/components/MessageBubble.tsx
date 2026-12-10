@@ -19,6 +19,7 @@ const fieldLabels: Record<DisplayedCondition, string> = {
   product_categories: "商品品类筛选",
   review_score_lt: "评价筛选",
   order_statuses: "订单状态",
+  payment_types: "支付方式筛选",
   comparison: "对比",
   sort: "排序",
   limit: "结果行数",
@@ -34,6 +35,14 @@ const orderStatusLabels: Record<string, string> = {
   processing: "处理中",
   shipped: "已发货",
   unavailable: "缺货",
+};
+
+const paymentTypeLabels: Record<string, string> = {
+  credit_card: "信用卡",
+  debit_card: "借记卡",
+  boleto: "巴西银行缴款单",
+  voucher: "代金券",
+  not_defined: "未定义",
 };
 
 const sortLabels: Record<QuerySort["by"], string> = {
@@ -73,6 +82,9 @@ function QueryConditions({ context, changed, pending }: {
     order_statuses: statuses?.length
       ? statuses.map((status) => orderStatusLabels[status] ?? status).join(" · ")
       : changed?.includes("order_statuses") ? "所有状态" : "",
+    payment_types: context.payment_types?.length
+      ? context.payment_types.map((type) => paymentTypeLabels[type] ?? type).join(" · ")
+      : changed?.includes("payment_types") ? "不限支付方式" : "",
     comparison: context.comparison === "previous_period"
       ? "环比"
       : context.comparison === "previous_year" ? "同比" : changed?.includes("comparison") ? "仅本期" : "",

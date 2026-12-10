@@ -2,6 +2,7 @@
 
 # Node / Angular
 /tmp
+/.runtime/
 /out-tsc
 /bazel-out
 /node_modules
