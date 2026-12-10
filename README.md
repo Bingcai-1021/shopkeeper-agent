@@ -206,7 +206,7 @@ uv run hf download BAAI/bge-large-zh-v1.5 --local-dir docker/embedding/bge-large
 ### 6. 启动 Docker 基础服务
 
 ```bash
-docker compose -f docker/docker-compose.yaml up -d
+docker compose --env-file .env -f docker/docker-compose.yaml up -d
 ```
 
 默认端口：

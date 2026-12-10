@@ -7,13 +7,13 @@
 1. 在本地 `.env` 配置 MySQL 应用账号 `baicai1021` 的密码，变量名为 `SHOPKEEPER_MYSQL_PASSWORD`。从仓库根目录启动基础设施。
 
    ```powershell
-   docker compose -f docker/docker-compose.yaml up -d
+   docker compose --env-file .env -f docker/docker-compose.yaml up -d
    ```
 
    本机如果已有 Olist MySQL 在 `3307` 运行，可以启动其余服务，继续使用该数仓。
 
    ```powershell
-   docker compose -f docker/docker-compose.yaml up -d elasticsearch kibana qdrant embedding
+   docker compose --env-file .env -f docker/docker-compose.yaml up -d elasticsearch kibana qdrant embedding
    ```
 
 2. 首次初始化的容器会创建应用账号并自动执行 [olist.sql](../docker/mysql/olist.sql)。复用旧卷时，先用管理员账号创建或更新 `baicai1021` 的密码，再运行该 SQL 授权。Compose 的环境变量只会在首次初始化时配置数据库账号。
