@@ -26,17 +26,19 @@ def compile_query(context: QueryContext):
     measures = []
     delivered = orders.c.order_status == "delivered"
 
-    if context.customer_states or "customer_state" in context.group_by:
+    if context.state_mode or "customer_state" in context.group_by:
         source = source.join(customers, orders.c.customer_id == customers.c.customer_id)
-    if context.customer_states:
+    if context.state_mode == "include":
         predicates.append(customers.c.customer_state.in_(context.customer_states))
+    elif context.state_mode == "exclude":
+        predicates.append(customers.c.customer_state.not_in(context.customer_states))
 
     for dimension in context.group_by:
-        if dimension == "month":
+        if dimension in ("month", "quarter"):
             groups.extend(
                 (
                     extract("year", order_date).label("year"),
-                    extract("month", order_date).label("month"),
+                    extract(dimension, order_date).label(dimension),
                 )
             )
         elif dimension == "customer_state":

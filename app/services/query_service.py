@@ -7,14 +7,21 @@
 """
 
 import json
+from collections.abc import Callable
 
 from langchain_huggingface import HuggingFaceEndpointEmbeddings
 
 from app.agent.context import DataAgentContext
 from app.agent.graph import graph
+from app.agent.query_context import QueryContext
 from app.agent.state import DataAgentState
 from app.repositories.es.value_es_repository import ValueESRepository
 from app.repositories.mysql.dw.dw_mysql_repository import DWMySQLRepository
+from app.repositories.mysql.dw.scoped_olist_query import (
+    ROW_LIMIT,
+    InvalidExploration,
+    ScopedOlistRepository,
+)
 from app.repositories.mysql.meta.meta_mysql_repository import MetaMySQLRepository
 from app.repositories.qdrant.column_qdrant_repository import ColumnQdrantRepository
 from app.repositories.qdrant.metric_qdrant_repository import MetricQdrantRepository
@@ -42,11 +49,11 @@ class QueryService:
         self.metric_qdrant_repository = metric_qdrant_repository
         self.value_es_repository = value_es_repository
 
-    async def query(self, query: str):
-        """执行一次问数工作流，并逐段产出 SSE 消息"""
-
+    def events(
+        self, query: str, warehouse: DWMySQLRepository, *, sql_instructions: str = ""
+    ):
         # State 只放会被图节点读写和合并的业务数据，外部工具对象不塞进 State
-        state = DataAgentState(query=query)
+        state = DataAgentState(query=query, sql_instructions=sql_instructions)
         # Context 保存本次图执行需要复用的外部依赖，节点通过 runtime.context 读取
         context = DataAgentContext(
             column_qdrant_repository=self.column_qdrant_repository,
@@ -54,13 +61,42 @@ class QueryService:
             metric_qdrant_repository=self.metric_qdrant_repository,
             value_es_repository=self.value_es_repository,
             meta_mysql_repository=self.meta_mysql_repository,
-            dw_mysql_repository=self.dw_mysql_repository,
+            dw_mysql_repository=warehouse,
         )
+        return graph.astream(input=state, context=context, stream_mode="custom")
+
+    async def explore(
+        self, plan: QueryContext, emit: Callable[[dict], None]
+    ) -> tuple[list[dict], dict]:
+        if not plan.exploration:
+            raise InvalidExploration("查询缺少分析目标")
+        warehouse = ScopedOlistRepository(self.dw_mysql_repository.session, plan)
+        grouping = "、".join(plan.group_by) or "按任务要求"
+        instructions = (
+            "日期和买家州筛选由系统统一添加，生成 SQL 时省略这两类筛选。"
+            f"结构化分组：{grouping}。"
+            "输出一条以 orders 为主表的 MySQL SELECT，允许 JOIN 和聚合。"
+            "分析日期采用自然日，业务口径遵循检索结果。"
+        )
+        async for event in self.events(
+            plan.exploration, warehouse, sql_instructions=instructions
+        ):
+            if event["type"] == "result":
+                rows = event["data"]
+                return rows[:ROW_LIMIT], {
+                    "sql": warehouse.executed_sql,
+                    "engine": "rag",
+                    "truncated": len(rows) > ROW_LIMIT,
+                }
+            emit(event)
+        raise RuntimeError("复杂查询未返回结果")
+
+    async def query(self, query: str):
+        """执行一次问数工作流，并逐段产出 SSE 消息"""
+
         try:
             # stream_mode="custom" 对应节点内部 writer(...) 写出的进度消息
-            async for chunk in graph.astream(
-                input=state, context=context, stream_mode="custom"
-            ):
+            async for chunk in self.events(query, self.dw_mysql_repository):
                 # SSE 要求每条消息以 data: 开头，并以两个换行符结束
                 # ensure_ascii=False 保留中文进度文案，default=str 兜底处理日期等非 JSON 类型
                 yield f"data: {json.dumps(chunk, ensure_ascii=False, default=str)}\n\n"

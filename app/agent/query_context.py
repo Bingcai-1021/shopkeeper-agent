@@ -3,11 +3,12 @@
 from calendar import monthrange
 from datetime import date
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Metric = Literal["gmv", "order_count"]
-Dimension = Literal["month", "customer_state"]
+Dimension = Literal["month", "quarter", "customer_state"]
 StateCode = Literal[
     "AC",
     "AL",
@@ -37,8 +38,9 @@ StateCode = Literal[
     "SE",
     "TO",
 ]
-ContextField = Literal["metrics", "period", "group_by", "customer_states", "comparison"]
-ResultReference = Literal["first", "latest"]
+ContextField = Literal[
+    "metrics", "period", "group_by", "customer_states", "comparison", "exploration"
+]
 
 OLIST_START = date(2016, 9, 4)
 OLIST_END = date(2018, 10, 18)
@@ -46,6 +48,17 @@ OLIST_END = date(2018, 10, 18)
 
 class QueryModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ResultOrdinal(QueryModel):
+    ordinal: int = Field(ge=1, le=1000000)
+
+
+class ResultById(QueryModel):
+    result_id: UUID
+
+
+ResultReference = Literal["first", "latest"] | ResultOrdinal | ResultById
 
 
 class DateRange(QueryModel):
@@ -71,7 +84,20 @@ class QueryContext(QueryModel):
     period: DateRange | None = None
     group_by: tuple[Dimension, ...] = ()
     customer_states: tuple[StateCode, ...] = ()
+    state_mode: Literal["include", "exclude"] | None = None
     comparison: Literal["previous_year"] | None = None
+    exploration: str | None = Field(default=None, min_length=1, max_length=400)
+
+    @model_validator(mode="before")
+    @classmethod
+    def restore_state_mode(cls, data):
+        if (
+            isinstance(data, dict)
+            and data.get("customer_states")
+            and not data.get("state_mode")
+        ):
+            return {**data, "state_mode": "include"}
+        return data
 
 
 class MetricChange(QueryModel):
@@ -83,9 +109,15 @@ class GroupChange(QueryModel):
     op: Literal["set_group_by"]
     values: tuple[Dimension, ...] = Field(max_length=2)
 
+    @model_validator(mode="after")
+    def one_time_grain(self):
+        if "month" in self.values and "quarter" in self.values:
+            raise ValueError("每次查询只能选择一种时间粒度")
+        return self
+
 
 class StatesChange(QueryModel):
-    op: Literal["set_states", "add_states", "remove_states"]
+    op: Literal["set_states", "add_states", "remove_states", "set_excluded_states"]
     values: tuple[StateCode, ...] = Field(min_length=1, max_length=27)
 
 
@@ -133,6 +165,7 @@ class QueryDelta(QueryModel):
         "chat",
         "preference",
         "forget",
+        "explore",
     ]
     changes: tuple[
         Annotated[
@@ -148,9 +181,10 @@ class QueryDelta(QueryModel):
         ...,
     ] = Field(default=(), max_length=12)
     message: str = Field(default="", max_length=256)
-    reference: ResultReference = "latest"
+    reference: ResultReference | None = None
     start_new: bool = False
     explain: bool = False
+    task: str | None = Field(default=None, min_length=1, max_length=400)
 
     @model_validator(mode="after")
     def validate_action(self):
@@ -159,10 +193,33 @@ class QueryDelta(QueryModel):
             "refine",
             "clarify",
             "compare",
+            "explore",
         ):
             raise ValueError("该意图不能同时修改查询条件")
-        if (self.start_new or self.explain) and self.intent != "compare":
+        if self.explain and self.intent != "compare":
             raise ValueError("只有同比意图可以开启新的对比计划或附加分析")
+        if self.start_new and self.intent not in ("compare", "explore"):
+            raise ValueError("该意图不支持另开查询计划")
+        if (self.task is not None) != (self.intent == "explore"):
+            raise ValueError("复杂分析必须明确分析目标")
+        if self.task is not None and any(
+            isinstance(change, MetricChange) for change in self.changes
+        ):
+            raise ValueError("复杂分析的指标应写在分析目标中")
+        if self.reference is not None and (
+            self.start_new
+            or self.intent
+            not in (
+                "refine",
+                "compare",
+                "clarify",
+                "reference",
+                "analysis",
+                "visualize",
+                "explore",
+            )
+        ):
+            raise ValueError("该意图不支持引用历史查询")
         return self
 
 
@@ -183,7 +240,8 @@ def resolve_query(
             status="unsupported",
             context=previous,
             changed=(),
-            message=delta.message or "当前支持按月份和买家州查询商品销售额或订单数。",
+            message=delta.message
+            or "当前支持按月份、季度和买家州查询商品销售额或订单数。",
         )
 
     base = (
@@ -192,28 +250,45 @@ def resolve_query(
     revised = base.model_dump()
     if delta.intent == "compare":
         revised["comparison"] = "previous_year"
+    if delta.intent == "explore":
+        revised.update(exploration=delta.task, metrics=(), comparison=None)
     for change in delta.changes:
         match change.op:
             case "set_metrics":
                 revised["metrics"] = tuple(dict.fromkeys(change.values))
+                revised["exploration"] = None
             case "add_metrics":
                 revised["metrics"] = tuple(
                     dict.fromkeys((*revised["metrics"], *change.values))
                 )
+                revised["exploration"] = None
             case "set_group_by":
                 revised["group_by"] = tuple(dict.fromkeys(change.values))
-            case "set_states":
+            case "set_states" | "set_excluded_states":
                 revised["customer_states"] = tuple(sorted(set(change.values)))
+                revised["state_mode"] = (
+                    "include" if change.op == "set_states" else "exclude"
+                )
             case "add_states":
-                revised["customer_states"] = tuple(
-                    sorted(set(revised["customer_states"]) | set(change.values))
-                )
+                states = set(revised["customer_states"])
+                if revised["state_mode"] == "exclude":
+                    states.difference_update(change.values)
+                    revised["state_mode"] = "exclude" if states else None
+                else:
+                    states.update(change.values)
+                    revised["state_mode"] = "include"
+                revised["customer_states"] = tuple(sorted(states))
             case "remove_states":
-                revised["customer_states"] = tuple(
-                    sorted(set(revised["customer_states"]) - set(change.values))
-                )
+                states = set(revised["customer_states"])
+                if revised["state_mode"] == "include":
+                    states.difference_update(change.values)
+                else:
+                    states.update(change.values)
+                    revised["state_mode"] = "exclude"
+                revised["customer_states"] = tuple(sorted(states))
             case "clear_states":
                 revised["customer_states"] = ()
+                revised["state_mode"] = None
             case "clear_comparison":
                 revised["comparison"] = None
             case "set_period":
@@ -224,8 +299,16 @@ def resolve_query(
     context = QueryContext.model_validate(revised)
     changed = tuple(
         field
-        for field in QueryContext.model_fields
+        for field in (
+            "metrics",
+            "period",
+            "group_by",
+            "customer_states",
+            "comparison",
+            "exploration",
+        )
         if getattr(previous, field) != getattr(context, field)
+        or (field == "customer_states" and previous.state_mode != context.state_mode)
     )
 
     if context.period and (
@@ -239,7 +322,7 @@ def resolve_query(
         )
 
     missing = []
-    if not context.metrics:
+    if not context.metrics and not context.exploration:
         missing.append("要查的指标（商品销售额或订单数）")
     if not context.period:
         missing.append("下单时间范围")
@@ -252,6 +335,13 @@ def resolve_query(
         )
 
     comparison_period = None
+    if context.exploration and context.comparison:
+        return ResolvedQuery(
+            status="unsupported",
+            context=previous,
+            changed=(),
+            message="这个分析口径暂时只能按单个时段查询。可以先查一个时段，再指定另一个时段复查。",
+        )
     if context.comparison and context.period:
         try:
             comparison_period = context.period.previous_year()

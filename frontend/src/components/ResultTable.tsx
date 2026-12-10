@@ -6,6 +6,7 @@ import { Database, FileJson } from "lucide-react";
 
 const columnLabels: Record<string, string> = {
   month: "月份",
+  quarter: "季度",
   customer_state: "买家州",
   gmv_brl: "商品销售额（BRL）",
   gmv_brl_previous: "去年同期商品销售额（BRL）",

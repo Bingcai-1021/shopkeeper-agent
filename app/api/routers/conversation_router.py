@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
 
 from app.agent.conversation_graph import Resolver, conversation_graph, interpret_query
-from app.api.dependencies import get_dw_session
+from app.api.dependencies import get_dw_session, get_query_service
 from app.clients.mysql_client_manager import meta_mysql_client_manager
 from app.core.log import logger
 from app.repositories.mysql.meta.conversation_repository import (
@@ -22,6 +22,7 @@ from app.repositories.mysql.meta.conversation_repository import (
     ConversationNotFound,
     ConversationRepository,
 )
+from app.services.query_service import QueryService
 
 conversation_router = APIRouter(prefix="/api/conversations")
 OWNER_COOKIE = "shopkeeper_conversation_owner"
@@ -102,6 +103,7 @@ async def submit_turn(
     repository: Repository,
     warehouse: Annotated[AsyncSession, Depends(get_dw_session)],
     resolver: Annotated[Resolver, Depends(get_turn_resolver)],
+    query_service: Annotated[QueryService, Depends(get_query_service)],
 ):
     owner = owner_for(request.cookies.get(OWNER_COOKIE))
     conversation_key = str(conversation_id)
@@ -132,11 +134,15 @@ async def submit_turn(
                             "previous": claimed.context,
                             "is_pending": claimed.is_pending,
                             "as_of": date.today(),
+                            "recent": await repository.recent_context(
+                                conversation_key, owner
+                            ),
                         },
                         context={
                             "warehouse": warehouse,
                             "resolver": resolver,
                             "load_result": load_result,
+                            "explore": query_service.explore,
                         },
                         stream_mode=["values", "custom"],
                     ):

@@ -12,12 +12,18 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
     select,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.agent.query_context import QueryContext, ResultReference
+from app.agent.query_context import (
+    QueryContext,
+    ResultById,
+    ResultOrdinal,
+    ResultReference,
+)
 from app.models.base import Base
 
 TURN_LEASE = timedelta(minutes=2)
@@ -247,21 +253,53 @@ class ConversationRepository:
                     return None
                 turn = await session.get(ConversationTurn, conversation.last_success_id)
             else:
+                result_id = ConversationTurn.outcome["result_id"].as_string()
+                statement = select(ConversationTurn).where(
+                    ConversationTurn.conversation_id == conversation_id,
+                    ConversationTurn.outcome["status"].as_string().in_(("ok", "empty")),
+                    result_id.is_not(None),
+                    func.coalesce(ConversationTurn.outcome["action"].as_string(), "")
+                    != "reference",
+                )
+                if isinstance(reference, ResultById):
+                    statement = statement.where(result_id == str(reference.result_id))
+                if isinstance(reference, ResultOrdinal):
+                    statement = statement.offset(reference.ordinal - 1)
                 turn = await session.scalar(
-                    select(ConversationTurn)
-                    .where(
-                        ConversationTurn.conversation_id == conversation_id,
-                        ConversationTurn.outcome["status"]
-                        .as_string()
-                        .in_(("ok", "empty")),
-                        ConversationTurn.outcome["result_id"].as_string().is_not(None),
-                    )
-                    .order_by(ConversationTurn.position)
-                    .limit(1)
+                    statement.order_by(ConversationTurn.position).limit(1)
                 )
             if turn and turn.outcome and turn.outcome.get("result_id"):
                 return turn.outcome
             return None
+
+    async def recent_context(self, conversation_id: str, owner: str) -> list[dict]:
+        async with self.sessions() as session:
+            await self._get(session, conversation_id, owner)
+            statement = (
+                select(ConversationTurn.query, ConversationTurn.outcome)
+                .where(
+                    ConversationTurn.conversation_id == conversation_id,
+                    ConversationTurn.outcome.is_not(None),
+                )
+                .order_by(ConversationTurn.position.desc())
+                .limit(4)
+            )
+            recent = []
+            for query, outcome in (await session.execute(statement)).all():
+                if outcome.get("action") == "reset":
+                    break
+                rows = outcome.get("data")
+                recent.append(
+                    {
+                        "question": query[:300],
+                        "status": outcome["status"],
+                        "message": outcome.get("message", "")[:200],
+                        "result_id": outcome.get("result_id"),
+                        "context": outcome.get("context"),
+                        "row_count": len(rows) if isinstance(rows, list) else None,
+                    }
+                )
+            return recent[::-1]
 
     async def finish(
         self, conversation_id: str, owner: str, turn_id: str, outcome: dict

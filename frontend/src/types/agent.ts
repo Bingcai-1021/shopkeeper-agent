@@ -18,9 +18,11 @@ export type ErrorEvent = {
 export type QueryContext = {
   metrics: ("gmv" | "order_count")[];
   period: { start: string; end: string } | null;
-  group_by: ("month" | "customer_state")[];
+  group_by: ("month" | "quarter" | "customer_state")[];
   customer_states: string[];
+  state_mode?: "include" | "exclude" | null;
   comparison?: "previous_year" | null;
+  exploration?: string | null;
 };
 
 export type TrendChartSpec = {

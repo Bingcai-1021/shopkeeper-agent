@@ -9,12 +9,21 @@ import { TrendChart } from "./TrendChart";
 import { cn, formatTime, toClipboardText } from "../lib/format";
 import type { ChatMessage, QueryContext } from "../types/agent";
 
-const fieldLabels: Record<keyof QueryContext, string> = {
+type DisplayedCondition = Exclude<keyof QueryContext, "state_mode">;
+
+const fieldLabels: Record<DisplayedCondition, string> = {
   metrics: "指标",
   period: "下单时间",
   group_by: "分组",
   customer_states: "买家州",
   comparison: "对比",
+  exploration: "分析目标",
+};
+
+const dimensionLabels: Record<QueryContext["group_by"][number], string> = {
+  month: "月份",
+  quarter: "季度",
+  customer_state: "买家州",
 };
 
 function QueryConditions({ context, changed, pending }: {
@@ -22,17 +31,20 @@ function QueryConditions({ context, changed, pending }: {
   changed: ChatMessage["changed"];
   pending?: boolean;
 }) {
-  const conditions: Record<keyof QueryContext, string> = {
+  const conditions: Record<DisplayedCondition, string> = {
     metrics: context.metrics.map((metric) => metric === "gmv" ? "已送达商品销售额（BRL）" : "订单数（所有状态）").join(" · "),
     period: context.period ? `${context.period.start} 至 ${context.period.end}（不含结束日）` : "",
-    group_by: context.group_by.map((dimension) => dimension === "month" ? "月份" : "买家州").join(" · ") || "汇总",
-    customer_states: context.customer_states.join(" · ") || "所有州",
+    group_by: context.group_by.map((dimension) => dimensionLabels[dimension]).join(" · ") || "汇总",
+    customer_states: context.state_mode === "exclude"
+      ? `排除 ${context.customer_states.join(" · ")}`
+      : context.customer_states.join(" · ") || (context.state_mode === "include" ? "无匹配州" : "所有州"),
     comparison: context.comparison ? "去年同期" : changed?.includes("comparison") ? "仅本期" : "",
+    exploration: context.exploration ?? "",
   };
 
   return (
     <dl className="mt-3 flex flex-wrap gap-2 border-t border-ink/10 pt-3 text-xs">
-      {(Object.keys(conditions) as (keyof QueryContext)[]).filter((key) => conditions[key]).map((key) => (
+      {(Object.keys(conditions) as DisplayedCondition[]).filter((key) => conditions[key]).map((key) => (
         <div key={key} className={cn("rounded border border-ink/10 px-2 py-1.5", changed?.includes(key) && "border-moss/35 bg-moss/10")}>
           <dt className="inline text-ink/55">{fieldLabels[key]}</dt>
           <dd className="ml-2 inline font-medium">

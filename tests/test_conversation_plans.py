@@ -3,6 +3,7 @@ from decimal import Decimal
 from unittest import TestCase
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.dialects import mysql
 
 from app.agent.query_context import QueryContext, QueryDelta, resolve_query
 from app.datasets.olist import (
@@ -72,6 +73,49 @@ class ConversationPlanTests(TestCase):
         )
         self.assertEqual(second.status, "ready")
         self.assertEqual(second.context.customer_states, ("SP",))
+
+    def test_state_exclusion_never_falls_back_to_all_states(self):
+        remove = {
+            "intent": "refine",
+            "changes": [{"op": "remove_states", "values": ["SP"]}],
+        }
+        excluded = self.resolve(remove, self.previous).context
+        self.assertEqual(excluded.state_mode, "exclude")
+        self.assertIn(
+            "NOT IN", str(compile_query(excluded).compile(dialect=mysql.dialect()))
+        )
+
+        legacy = QueryContext.model_validate(
+            {
+                **self.previous.model_dump(exclude={"state_mode"}),
+                "customer_states": ["SP"],
+            }
+        )
+        empty = self.resolve(remove, legacy).context
+        self.assertEqual(empty.state_mode, "include")
+        self.assertEqual(empty.customer_states, ())
+        self.assertIn(
+            "customer_state IN",
+            str(compile_query(empty).compile(dialect=mysql.dialect())),
+        )
+        cleared = self.resolve(
+            {"intent": "refine", "changes": [{"op": "clear_states"}]}, empty
+        ).context
+        self.assertEqual(cleared, self.previous)
+
+    def test_switch_to_quarter_keeps_period_and_compiles_calendar_quarter(self):
+        quarter = self.resolve(
+            {
+                "intent": "refine",
+                "changes": [{"op": "set_group_by", "values": ["quarter"]}],
+            },
+            self.previous,
+        )
+        self.assertEqual(quarter.context.period, self.previous.period)
+        self.assertIn(
+            "EXTRACT(quarter FROM",
+            str(compile_query(quarter.context).compile(dialect=mysql.dialect())),
+        )
 
     def test_relative_year_outside_snapshot_does_not_become_query_plan(self):
         result = self.resolve(

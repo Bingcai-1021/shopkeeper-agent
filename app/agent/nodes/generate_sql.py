@@ -31,6 +31,8 @@ async def generate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
         date_info = state["date_info"]
         db_info = state["db_info"]
         query = state["query"]
+        if instructions := state.get("sql_instructions"):
+            query = f"{query}\n{instructions}"
 
         prompt = PromptTemplate(
             template=load_prompt("generate_sql"),

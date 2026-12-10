@@ -13,16 +13,16 @@ PERCENT_PRECISION = Decimal("0.01")
 def compare_rows(
     context: QueryContext, current: list[dict], previous: list[dict]
 ) -> list[dict]:
-    """Align last year's months with the current months and compare group values."""
+    """Align last year's periods with the current periods and compare group values."""
     dimensions = context.group_by
 
     def key_for(row: dict, *, baseline: bool) -> tuple:
         values = []
         for dimension in dimensions:
             value = row[dimension]
-            if baseline and dimension == "month":
-                year, month = value.split("-")
-                value = f"{int(year) + 1:04d}-{month}"
+            if baseline and dimension in ("month", "quarter"):
+                year, period = value.split("-")
+                value = f"{int(year) + 1:04d}-{period}"
             values.append(value)
         return tuple(values)
 
@@ -123,7 +123,7 @@ def replay_result(
         }
 
     context = QueryContext.model_validate(source["context"])
-    if context.group_by != ("month",) or not source.get("data"):
+    if context.group_by != ("month",) or not context.metrics or not source.get("data"):
         return {
             "status": "notice",
             "message": "折线图需要有数据的按月结果。请先说「按月统计」。",

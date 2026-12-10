@@ -1,6 +1,7 @@
 from datetime import date
 from importlib.util import find_spec
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
+from unittest.mock import AsyncMock, patch
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -96,6 +97,47 @@ class ConversationIntentTests(TestCase):
         self.assertEqual(replay_result("reference", source)["status"], "ok")
         self.assertEqual(replay_result("visualize", None)["status"], "notice")
 
+    def test_yoy_aligns_matching_quarters(self):
+        context = self.context.model_copy(
+            update={"group_by": ("quarter",), "metrics": ("gmv",)}
+        )
+        compared = compare_rows(
+            context,
+            [{"quarter": "2018-Q1", "gmv_brl": "20.00"}],
+            [{"quarter": "2017-Q1", "gmv_brl": "10.00"}],
+        )
+        self.assertEqual(len(compared), 1)
+        self.assertEqual(compared[0]["gmv_brl_yoy_pct"], "100.00")
+
+
+class ConversationRouterTests(IsolatedAsyncioTestCase):
+    async def test_invalid_model_output_retries_and_does_not_create_a_draft(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_API_KEY": "offline-test",
+                "SHOPKEEPER_MYSQL_PASSWORD": "mysql-test",
+            },
+        ):
+            from app.agent.conversation_graph import conversation_graph
+
+        async def invalid(*args):
+            return QueryDelta.model_validate_json('{"intent":"bad"}')
+
+        resolver = AsyncMock(side_effect=invalid)
+        result = await conversation_graph.ainvoke(
+            {
+                "query": "question",
+                "previous": QueryContext(),
+                "is_pending": False,
+                "as_of": date(2026, 12, 10),
+            },
+            context={"resolver": resolver, "warehouse": None, "load_result": None},
+        )
+        self.assertEqual(resolver.await_count, 2)
+        self.assertEqual(result["outcome"]["status"], "error")
+        self.assertEqual(result["outcome"]["error_code"], "invalid_intent_output")
+
 
 @skipUnless(find_spec("aiosqlite"), "requires the optional SQLite test driver")
 class ConversationResultTests(IsolatedAsyncioTestCase):
@@ -140,3 +182,59 @@ class ConversationResultTests(IsolatedAsyncioTestCase):
         claimed = await repository.claim(conversation, "owner", "new", 3, "new")
         self.assertFalse(claimed.is_pending)
         self.assertEqual(claimed.context, QueryContext())
+
+    async def test_numbered_query_excludes_replays_and_lookup_stays_in_conversation(
+        self,
+    ):
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                Base.metadata.create_all, tables=CONVERSATION_TABLES
+            )
+        repository = ConversationRepository(
+            async_sessionmaker(engine, expire_on_commit=False)
+        )
+        conversation = await repository.create("owner")
+        other = await repository.create("owner")
+        first = {
+            "status": "ok",
+            "result_id": "01111111-1111-4111-8111-111111111111",
+            "context": {},
+        }
+        second = {
+            "status": "ok",
+            "result_id": "02222222-2222-4222-8222-222222222222",
+            "context": {},
+        }
+        for revision, outcome in enumerate(
+            (first, {"status": "error"}, {**first, "action": "reference"}, second)
+        ):
+            label = f"question {revision}"
+            claimed = await repository.claim(
+                conversation, "owner", label, revision, label
+            )
+            await repository.finish(conversation, "owner", claimed.turn_id, outcome)
+
+        from app.agent.query_context import ResultById, ResultOrdinal
+
+        self.assertEqual(
+            await repository.query_result(
+                conversation, "owner", ResultOrdinal(ordinal=2)
+            ),
+            second,
+        )
+        self.assertEqual(
+            await repository.query_result(
+                conversation, "owner", ResultById(result_id=first["result_id"])
+            ),
+            first,
+        )
+        self.assertIsNone(
+            await repository.query_result(
+                other, "owner", ResultById(result_id=first["result_id"])
+            )
+        )
+        recent = await repository.recent_context(conversation, "owner")
+        self.assertEqual(recent[-1]["result_id"], second["result_id"])
+        self.assertNotIn("data", recent[-1])
