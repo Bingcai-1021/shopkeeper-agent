@@ -1,7 +1,7 @@
 """Business state and validated changes for a conversation turn."""
 
 from calendar import monthrange
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -96,6 +96,72 @@ class ResultById(QueryModel):
 
 
 ResultReference = Literal["first", "latest"] | ResultOrdinal | ResultById
+
+TimeGrain = Literal["day", "week", "month", "quarter"]
+PreferenceKey = Literal["time_grain", "metrics", "customer_scope"]
+
+
+class CustomerScopeValue(QueryModel):
+    customer_states: tuple[StateCode, ...] = Field(min_length=1, max_length=27)
+    state_mode: Literal["include", "exclude"] = "include"
+
+
+PreferenceValue = TimeGrain | tuple[Metric, ...] | CustomerScopeValue
+
+
+def _validate_preference_value(
+    key: PreferenceKey,
+    value: PreferenceValue,
+    metric_scope: Metric | None,
+) -> None:
+    if key == "time_grain":
+        if not isinstance(value, str):
+            raise ValueError("默认时间粒度必须是 day、week、month 或 quarter。")
+    elif key == "metrics":
+        if metric_scope is not None:
+            raise ValueError("默认指标不能绑定到另一个指标。")
+        if not isinstance(value, tuple) or not value:
+            raise ValueError("默认指标必须是非空指标列表。")
+    elif not isinstance(value, CustomerScopeValue):
+        raise ValueError("默认地区必须是州代码和包含或排除方式。")
+
+
+class PreferenceChange(QueryModel):
+    """One explicit, owner-scoped long-term preference operation."""
+
+    operation: Literal["set", "forget"]
+    key: PreferenceKey
+    metric_scope: Metric | None = None
+    value: PreferenceValue | None = None
+    all_scopes: bool = False
+
+    @model_validator(mode="after")
+    def validate_operation(self):
+        if self.operation == "set":
+            if self.all_scopes:
+                raise ValueError("保存偏好时不能同时要求清除其他范围。")
+            if self.value is None:
+                raise ValueError("保存偏好必须给出值。")
+            _validate_preference_value(self.key, self.value, self.metric_scope)
+        else:
+            if self.value is not None:
+                raise ValueError("遗忘偏好时不能同时给出新值。")
+            if self.all_scopes and self.metric_scope is not None:
+                raise ValueError("全部遗忘时不能同时限定指标范围。")
+        return self
+
+
+class UserPreference(QueryModel):
+    key: PreferenceKey
+    metric_scope: Metric | None = None
+    value: PreferenceValue
+    updated_at: datetime
+    source_turn_id: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_value(self):
+        _validate_preference_value(self.key, self.value, self.metric_scope)
+        return self
 
 
 def shift_months(day: date, offset: int) -> date:
@@ -317,6 +383,7 @@ class QueryDelta(QueryModel):
         ...,
     ] = Field(default=(), max_length=12)
     message: str = Field(default="", max_length=256)
+    preference: PreferenceChange | None = None
     reference: ResultReference | None = None
     start_new: bool = False
     explain: bool = False
@@ -342,6 +409,14 @@ class QueryDelta(QueryModel):
             raise ValueError("该意图不支持另开查询计划")
         if (self.task is not None) != (self.intent == "explore"):
             raise ValueError("复杂分析必须明确分析目标")
+        if self.intent in ("preference", "forget"):
+            if self.preference is None:
+                raise ValueError("偏好意图必须说明具体的偏好操作。")
+            expected = "set" if self.intent == "preference" else "forget"
+            if self.preference.operation != expected:
+                raise ValueError("偏好操作与意图不一致。")
+        elif self.preference is not None:
+            raise ValueError("只有偏好或遗忘意图可以修改长期记忆")
         if self.dynamic_dimension is not None and (
             self.intent != "explore" or self.dynamic_dimension not in DYNAMIC_DIMENSIONS
         ):

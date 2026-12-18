@@ -8,6 +8,7 @@
 
 import json
 from collections.abc import Callable
+from datetime import date
 
 from langchain_huggingface import HuggingFaceEndpointEmbeddings
 
@@ -57,6 +58,8 @@ class QueryService:
         *,
         sql_instructions: str = "",
         refresh_on_schema_error: bool = False,
+        query_plan: dict | None = None,
+        as_of: date | None = None,
     ):
         # State 只放会被图节点读写和合并的业务数据，外部工具对象不塞进 State
         state = DataAgentState(
@@ -64,6 +67,10 @@ class QueryService:
             sql_instructions=sql_instructions,
             refresh_on_schema_error=refresh_on_schema_error,
         )
+        if query_plan is not None:
+            state["query_plan"] = query_plan
+        if as_of is not None:
+            state["as_of"] = as_of.isoformat()
         # Context 保存本次图执行需要复用的外部依赖，节点通过 runtime.context 读取
         context = DataAgentContext(
             column_qdrant_repository=self.column_qdrant_repository,
@@ -76,10 +83,19 @@ class QueryService:
         return graph.astream(input=state, context=context, stream_mode="custom")
 
     async def explore(
-        self, plan: QueryContext, emit: Callable[[dict], None]
+        self, plan: QueryContext, emit: Callable[[dict], None], *, as_of: date | None = None
     ) -> tuple[list[dict], dict]:
         if not plan.exploration:
             raise InvalidExploration("查询缺少分析目标")
+        if (
+            (plan.state_role == "seller" and plan.state_mode)
+            or plan.product_categories
+            or plan.review_score_lt is not None
+            or plan.payment_types
+        ):
+            raise InvalidExploration(
+                "当前 RAG 查询不能保证这些结构化筛选条件（卖家州、品类、评价或支付方式），请调整分析维度"
+            )
         warehouse = ScopedOlistRepository(self.dw_mysql_repository.session, plan)
         grouping = (
             "、".join(
@@ -115,6 +131,8 @@ class QueryService:
             warehouse,
             sql_instructions=instructions,
             refresh_on_schema_error=True,
+            query_plan=plan.model_dump(mode="json"),
+            as_of=as_of,
         ):
             if event["type"] == "result":
                 rows = event["data"]

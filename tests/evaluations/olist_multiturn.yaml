@@ -386,7 +386,7 @@ groups:
     special: long_term
     turns:
       - ask: 以后分析销售额时默认按月统计。
-        expect: {status: [unsupported, clarification], intent: preference, action: preference, sql: false, unsupported: true}
+        expect: {status: notice, intent: preference, action: preference, sql: false}
       - new_session: true
         ask: 查询2017年销售额。
         expect: {status: ok, intent: new_topic, sql: true, engine: structured, reference: structured, rows: 12, context: {metrics: [gmv], group_by: [month], period: *year_2017}}
@@ -396,12 +396,12 @@ groups:
         ask: 查询2018年上半年销售额。
         expect: {status: ok, intent: new_topic, sql: true, engine: structured, reference: structured, rows: 6, context: {metrics: [gmv], group_by: [month], period: *h1_2018}}
       - ask: 以后默认按季度统计。
-        expect: {status: [unsupported, clarification], intent: preference, action: preference, sql: false, unsupported: true}
+        expect: {status: notice, intent: preference, action: preference, sql: false}
       - new_session: true
         ask: 查询2018年上半年销售额。
         expect: {status: ok, intent: new_topic, sql: true, engine: structured, reference: structured, rows: 2, context: {metrics: [gmv], group_by: [quarter], period: *h1_2018}}
       - ask: 忘记之前的默认时间粒度。
-        expect: {status: [unsupported, clarification], intent: forget, action: forget, sql: false, unsupported: true}
+        expect: {status: notice, intent: forget, action: forget, sql: false}
       - new_session: true
         ask: 查询2018年上半年销售额。
         expect: {status: ok, intent: new_topic, sql: true, engine: structured, reference: structured, rows: 1, context: {metrics: [gmv], group_by: [], period: *h1_2018}}

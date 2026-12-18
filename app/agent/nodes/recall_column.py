@@ -7,15 +7,14 @@
 """
 
 from langchain_core.output_parsers import JsonOutputParser
-from langchain_core.prompts import PromptTemplate
 from langgraph.runtime import Runtime
 
 from app.agent.context import DataAgentContext
+from app.agent.context_budget import build_prompt_context, invoke_model, rag_input
 from app.agent.llm import llm
 from app.agent.state import DataAgentState
 from app.core.log import logger
 from app.entities.column_info import ColumnInfo
-from app.prompt.prompt_loader import load_prompt
 
 
 async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext]):
@@ -28,22 +27,15 @@ async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext
     try:
         # state 保存图内业务中间结果：原始问题和上游抽取出的关键词
         keywords = state["keywords"]
-        query = state["query"]
         # context 保存外部运行时工具：向量仓储和 Embedding 客户端
         column_qdrant_repository = runtime.context["column_qdrant_repository"]
         embedding_client = runtime.context["embedding_client"]
 
-        # 用 LLM 把用户问法扩展成“字段语义”列表，例如“销售总额”可扩展出“销售金额”
-        prompt = PromptTemplate(
-            template=load_prompt("extend_keywords_for_column_recall"),
-            input_variables=["query"], # 声明这个模板需要一个叫query的输入
+        packed = build_prompt_context(
+            "recall", "extend_keywords_for_column_recall", rag_input(state)
         )
-        # 提示词要求模型只输出 JSON 数组，解析后 result 就是 list[str]
-        output_parser = JsonOutputParser()
-        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON（解析为Python对象）
-        chain = prompt | llm | output_parser
-
-        result = await chain.ainvoke({"query": query})
+        response = await invoke_model("recall", llm, packed.messages)
+        result = await JsonOutputParser().ainvoke(response)
 
         # 原始关键词和 LLM 扩展词一起参与召回；set 去重，避免重复请求同一关键词
         keywords = set(keywords + result)

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
 
+from app.agent.context_manager import ContextManager
 from app.agent.conversation_graph import Resolver, conversation_graph, interpret_query
 from app.api.dependencies import get_dw_session, get_query_service
 from app.clients.mysql_client_manager import meta_mysql_client_manager
@@ -123,8 +124,12 @@ async def submit_turn(
     async def load_result(reference):
         return await repository.query_result(conversation_key, owner, reference)
 
+    context_manager = ContextManager(repository, query_service.embedding_client)
+
     async def stream():
         outcome, revision = claimed.outcome, claimed.revision
+        delta = None
+        memory_change = None
         if outcome is None:
             try:
                 # Leave time for one RAG repair within the repository's two-minute lease.
@@ -135,15 +140,14 @@ async def submit_turn(
                             "previous": claimed.context,
                             "is_pending": claimed.is_pending,
                             "as_of": date.today(),
-                            "recent": await repository.recent_context(
-                                conversation_key, owner
-                            ),
                         },
                         context={
                             "warehouse": warehouse,
                             "resolver": resolver,
                             "load_result": load_result,
                             "explore": query_service.explore,
+                            "context_manager": context_manager,
+                            "turn": claimed,
                         },
                         stream_mode=["values", "custom"],
                     ):
@@ -151,6 +155,10 @@ async def submit_turn(
                             yield sse(data)
                         else:
                             outcome = data.get("outcome", outcome)
+                            if data.get("delta") is not None:
+                                delta = data["delta"]
+                            if data.get("preference_change") is not None:
+                                memory_change = data["preference_change"]
             except asyncio.CancelledError:
                 # A disconnect can cancel the stream. The lease also allows retry after process loss.
                 await asyncio.shield(
@@ -175,13 +183,30 @@ async def submit_turn(
                 }
 
             outcome = outcome or {"status": "error", "message": "本轮没有返回结果。"}
+            topic_id = claimed.topic_id
+            new_topic = delta is not None and (
+                delta.intent == "new_topic" or delta.start_new
+            )
+            if new_topic and outcome["status"] in ("ok", "empty", "clarification"):
+                topic_id = claimed.turn_id
+            if delta is not None and delta.intent == "reset":
+                topic_id = claimed.turn_id
             try:
                 revision = await repository.finish(
-                    conversation_key, owner, claimed.turn_id, outcome
+                    conversation_key,
+                    owner,
+                    claimed.turn_id,
+                    outcome,
+                    topic_id=topic_id,
+                    preference_change=memory_change,
                 )
             except ConversationConflict as error:
                 yield sse({"type": "error", "message": str(error)})
                 return
+            if outcome["status"] in ("ok", "empty", "clarification"):
+                context_manager.schedule_summary_refresh(
+                    conversation_key, owner, topic_id
+                )
         yield sse(
             {
                 "type": "turn_result",

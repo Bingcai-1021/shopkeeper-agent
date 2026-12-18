@@ -154,6 +154,9 @@ class Evaluation:
             url, revision = await self.create(client)
             previous = []
             for number, spec in enumerate(group["turns"], start=1):
+                if number > 1 and spec.get("new_session"):
+                    url, revision = await self.create(client)
+                    previous = []
                 payload = self.payload(spec["ask"], revision)
                 trace = {}
                 try:
@@ -624,28 +627,6 @@ async def run(args):
                 special = group.get("special")
                 if special == "isolation":
                     isolation = group
-                    continue
-                if special == "long_term":
-                    for index, spec in enumerate(group["turns"], start=1):
-                        suite.records.append(
-                            {
-                                "group": str(group["id"]),
-                                "repetition": 1,
-                                "turn": index,
-                                "question": spec["ask"],
-                                "executed": False,
-                                "metrics": {},
-                                "checks": {},
-                                "classification": "UNSUPPORTED"
-                                if special == "long_term"
-                                else "BLOCKED",
-                                "errors": [
-                                    "跨会话偏好尚未实现"
-                                    if special == "long_term"
-                                    else "独立会话控制测试未运行"
-                                ],
-                            }
-                        )
                     continue
                 repeats = 1 if args.once else group.get("repeats", 1)
                 tasks.extend(

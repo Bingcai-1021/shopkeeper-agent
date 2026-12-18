@@ -40,6 +40,18 @@ es:
   port: 9200
   index_name: olist_value_index
 
+context:
+  # Model-specific tokenizer may differ; provider usage is recorded separately.
+  budgets:
+    intent: {target: 6000, hard_limit: 10000, output_reserve: 1024}
+    chat: {target: 2000, hard_limit: 4000, output_reserve: 512}
+    summary: {target: 3000, hard_limit: 6000, output_reserve: 768}
+    history: {target: 2000, hard_limit: 4000, output_reserve: 512}
+    recall: {target: 2000, hard_limit: 4000, output_reserve: 512}
+    filter: {target: 5000, hard_limit: 9000, output_reserve: 1024}
+    generate_sql: {target: 8000, hard_limit: 12000, output_reserve: 1024}
+    correct_sql: {target: 10000, hard_limit: 16000, output_reserve: 1536}
+
 llm:
   model_name: deepseek-flash
   api_key: ${oc.env:LLM_API_KEY}

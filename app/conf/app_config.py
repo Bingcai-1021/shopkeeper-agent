@@ -6,7 +6,7 @@
 就可以按属性方式读取日志 MySQL Qdrant Embedding Elasticsearch 和 LLM 配置
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -90,6 +90,29 @@ class LLMConfig:
 
 
 @dataclass
+class ModelBudget:
+    """Estimated input target, input cap and reserved output tokens."""
+
+    target: int
+    hard_limit: int
+    output_reserve: int
+
+
+@dataclass
+class ContextConfig:
+    budgets: dict[str, ModelBudget] = field(default_factory=lambda: {
+        "intent": ModelBudget(6000, 10000, 1024),
+        "chat": ModelBudget(2000, 4000, 512),
+        "summary": ModelBudget(3000, 6000, 768),
+        "history": ModelBudget(2000, 4000, 512),
+        "recall": ModelBudget(2000, 4000, 512),
+        "filter": ModelBudget(5000, 9000, 1024),
+        "generate_sql": ModelBudget(8000, 12000, 1024),
+        "correct_sql": ModelBudget(10000, 16000, 1536),
+    })
+
+
+@dataclass
 class AppConfig:
     """项目级总配置入口"""
 
@@ -100,6 +123,7 @@ class AppConfig:
     embedding: EmbeddingConfig
     es: ESConfig
     llm: LLMConfig
+    context: ContextConfig = field(default_factory=ContextConfig)
 
 
 # 从当前文件位置回到项目根目录，再定位到 conf/app_config.yaml

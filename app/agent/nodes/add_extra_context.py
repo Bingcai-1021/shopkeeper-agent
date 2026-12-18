@@ -36,7 +36,7 @@ async def add_extra_context(state: DataAgentState, runtime: Runtime[DataAgentCon
         dw_mysql_repository = runtime.context["dw_mysql_repository"]
 
         # 当前日期信息会帮助模型处理“今天 本月 本季度 最近 N 天”等相对时间表达
-        today = date.today()
+        today = date.fromisoformat(state["as_of"]) if state.get("as_of") else date.today()
         date_str = today.strftime("%Y-%m-%d")
         weekday = today.strftime("%A")
         quarter = f"Q{(today.month - 1) // 3 + 1}"
