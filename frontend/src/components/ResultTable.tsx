@@ -45,6 +45,7 @@ for (const { key, label, unit } of Object.values(metricColumns)) {
   columnLabels.set(`${key}_change`, withUnit(`${label}变化`, unit === "%" ? "百分点" : unit));
   columnLabels.set(`${key}_yoy_pct`, `${label}同比（%）`);
   columnLabels.set(`${key}_pop_pct`, `${label}环比（%）`);
+  columnLabels.set(`${key}_custom_pct`, `${label}时段变化率（%）`);
 }
 
 function normalizeRows(data: unknown): Array<Record<string, unknown>> {

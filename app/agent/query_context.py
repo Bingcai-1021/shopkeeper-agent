@@ -17,7 +17,7 @@ from app.agent.olist_catalog import (
     requested_dynamic_dimension,
 )
 
-ComparisonKind = Literal["previous_year", "previous_period"]
+ComparisonKind = Literal["previous_year", "previous_period", "custom"]
 OrderStatus = Literal[
     "created",
     "approved",
@@ -69,6 +69,7 @@ ContextField = Literal[
     "order_statuses",
     "payment_types",
     "comparison",
+    "custom_baseline",
     "exploration",
     "sort",
     "limit",
@@ -237,6 +238,7 @@ class QueryContext(QueryModel):
     order_statuses: tuple[OrderStatus, ...] = ()
     payment_types: tuple[PaymentType, ...] = ()
     comparison: ComparisonKind | None = None
+    custom_baseline: DateRange | None = None
     exploration: str | None = Field(default=None, min_length=1, max_length=400)
     dynamic_dimension: str | None = None
     sort: SortSpec | None = None
@@ -343,6 +345,34 @@ class RelativePeriod(QueryModel):
         )
 
 
+StatisticKind = Literal["max", "min", "range", "mean", "sum", "share"]
+ChartType = Literal["bar", "line"]
+ExportFormat = Literal["csv", "json"]
+
+
+class StatisticsAction(QueryModel):
+    op: Literal["statistics"]
+    statistic: StatisticKind
+    metric: Metric | None = None
+    share_value: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_share(self):
+        if self.share_value is not None and self.statistic != "share":
+            raise ValueError("只有占比计算可以指定要比较的分组值。")
+        return self
+
+
+class ChartAction(QueryModel):
+    op: Literal["chart"]
+    chart_type: ChartType | None = None
+
+
+class ExportAction(QueryModel):
+    op: Literal["export"]
+    format: ExportFormat
+
+
 class QueryDelta(QueryModel):
     intent: Literal[
         "new_topic",
@@ -354,9 +384,11 @@ class QueryDelta(QueryModel):
         "reference",
         "summarize",
         "visualize",
+        "export",
         "reset",
         "chat",
         "capabilities",
+        "knowledge",
         "preference",
         "forget",
         "explore",
@@ -388,9 +420,20 @@ class QueryDelta(QueryModel):
     start_new: bool = False
     explain: bool = False
     comparison: ComparisonKind | None = None
+    custom_baseline: DateRange | None = None
     task: str | None = Field(default=None, min_length=1, max_length=400)
     dynamic_dimension: str | None = None
-    statistic: Literal["max", "min", "range", "mean"] | None = None
+    statistic: StatisticKind | None = None
+    statistic_metric: Metric | None = None
+    share_value: str | None = Field(default=None, min_length=1, max_length=200)
+    chart_type: ChartType | None = None
+    export_format: ExportFormat | None = None
+    post_actions: tuple[
+        Annotated[
+            StatisticsAction | ChartAction | ExportAction, Field(discriminator="op")
+        ],
+        ...,
+    ] = Field(default=(), max_length=3)
     full_result: bool = False
 
     @model_validator(mode="after")
@@ -405,6 +448,10 @@ class QueryDelta(QueryModel):
             raise ValueError("该意图不能同时修改查询条件")
         if (self.explain or self.comparison is not None) and self.intent != "compare":
             raise ValueError("只有对比意图可以指定对比方式或附加分析")
+        if self.custom_baseline is not None and (
+            self.intent != "compare" or self.comparison != "custom"
+        ):
+            raise ValueError("指定对照期需要自定义时段对比。")
         if self.start_new and self.intent not in ("compare", "explore", "clarify"):
             raise ValueError("该意图不支持另开查询计划")
         if (self.task is not None) != (self.intent == "explore"):
@@ -423,8 +470,34 @@ class QueryDelta(QueryModel):
             raise ValueError("动态维度需要走元数据检索")
         if (self.statistic is not None) != (self.intent == "summarize"):
             raise ValueError("结果计算需要明确计算方式")
-        if self.full_result and self.intent != "visualize":
-            raise ValueError("只在图表引用时使用完整结果选项")
+        if self.statistic_metric is not None and self.intent != "summarize":
+            raise ValueError("只有结果计算可以指定统计指标。")
+        if self.share_value is not None and self.statistic != "share":
+            raise ValueError("只有占比计算可以指定要比较的分组值。")
+        if self.chart_type is not None and self.intent != "visualize":
+            raise ValueError("只有绘图意图可以指定图表类型。")
+        if self.export_format is not None and self.intent != "export":
+            raise ValueError("只有导出意图可以指定文件类型。")
+        if self.post_actions:
+            if self.intent not in (
+                "new_topic",
+                "refine",
+                "compare",
+                "explore",
+                "reference",
+            ):
+                raise ValueError("该意图不能附带后续结果操作。")
+            if len({action.op for action in self.post_actions}) != len(
+                self.post_actions
+            ):
+                raise ValueError("同一结果操作只允许一次。")
+        if self.full_result and self.intent not in (
+            "visualize",
+            "summarize",
+            "analysis",
+            "export",
+        ):
+            raise ValueError("只在历史结果分析或图表引用时使用完整结果选项")
         if self.reference is not None and (
             self.start_new
             or self.intent
@@ -436,6 +509,7 @@ class QueryDelta(QueryModel):
                 "summarize",
                 "analysis",
                 "visualize",
+                "export",
                 "explore",
             )
         ):
@@ -509,12 +583,14 @@ def resolve_query(
     revised = base.model_dump()
     if delta.intent == "compare":
         revised["comparison"] = delta.comparison or "previous_year"
+        revised["custom_baseline"] = delta.custom_baseline
     if delta.intent == "explore":
         revised.update(
             exploration=delta.task,
             dynamic_dimension=delta.dynamic_dimension,
             metrics=(),
             comparison=None,
+            custom_baseline=None,
         )
     for change in delta.changes:
         match change.op:
@@ -586,6 +662,7 @@ def resolve_query(
                 revised["limit"] = change.value
             case "clear_comparison":
                 revised["comparison"] = None
+                revised["custom_baseline"] = None
             case "set_period":
                 revised["period"] = DateRange(start=change.start, end=change.end)
             case "set_relative_period":
@@ -616,6 +693,7 @@ def resolve_query(
             "order_statuses",
             "payment_types",
             "comparison",
+            "custom_baseline",
             "exploration",
             "dynamic_dimension",
             "sort",
@@ -640,6 +718,8 @@ def resolve_query(
         missing.append("要查的指标（商品销售额或订单数）")
     if not context.period:
         missing.append("下单时间范围")
+    if context.comparison == "custom" and context.custom_baseline is None:
+        missing.append("自定义对照期起止日期")
     if (
         context.sort
         and not context.exploration
@@ -714,20 +794,27 @@ def resolve_comparison(
     period = coverage.requested_period
     assert period is not None
     try:
-        baseline = (
-            period.previous_period()
-            if context.comparison == "previous_period"
-            else period.previous_year()
-        )
+        if context.comparison == "custom":
+            if context.custom_baseline is None:
+                raise ValueError("缺少自定义对照期")
+            baseline = context.custom_baseline
+        else:
+            baseline = (
+                period.previous_period()
+                if context.comparison == "previous_period"
+                else period.previous_year()
+            )
     except ValueError:
         return ResolvedQuery(
             status="clarification",
             context=context,
             changed=changed,
             time_coverage=coverage,
-            message="请指定一个完整自然月或自然季度进行环比。"
-            if context.comparison == "previous_period"
-            else "这段时间无法对应到去年的有效区间，请调整同比日期。",
+            message={
+                "previous_period": "请指定一个完整自然月或自然季度进行环比。",
+                "previous_year": "这段时间无法对应到去年的有效区间，请调整同比日期。",
+                "custom": "请给出有明确起止日期的自定义对照期。",
+            }.get(context.comparison, "请调整查询时段。"),
         )
 
     baseline_coverage = measure_coverage(baseline)
@@ -786,7 +873,7 @@ def resolve_comparison(
     if (
         not current_effective
         or not baseline_effective
-        or (context.comparison == "previous_period" and incomplete)
+        or (context.comparison in ("previous_period", "custom") and incomplete)
     ):
         return ResolvedQuery(
             status="outside_coverage",
@@ -797,6 +884,17 @@ def resolve_comparison(
         )
     current_days = (current_effective.end - current_effective.start).days
     baseline_days = (baseline_effective.end - baseline_effective.start).days
+    time_groups = {"day", "week", "month", "quarter"} & set(context.group_by)
+    if context.comparison == "custom" and time_groups & {"month", "quarter"}:
+        grain = "month" if "month" in time_groups else "quarter"
+        if calendar_bucket_lengths(current_effective, grain) != calendar_bucket_lengths(
+            baseline_effective, grain
+        ):
+            return ResolvedQuery(
+                status="clarification",
+                **details,
+                message="自定义两期的时间分组无法逐项对齐，请选择相同长度的日期分组或改为总量对比。",
+            )
     if (
         "week" in context.group_by
         and (current_effective.start - baseline_effective.start).days % 7
@@ -807,6 +905,16 @@ def resolve_comparison(
             message="两期的星期起点不同，按自然周比较会把不同天数组合在一起。请确认改按日或月比较。",
         )
     if current_days != baseline_days:
+        if context.comparison == "custom" and not time_groups:
+            if context.sort and context.sort.by == "pct":
+                return ResolvedQuery(
+                    status="clarification",
+                    **details,
+                    message="自定义两期天数不同，增长率无法直接比较。请改按绝对值或差额排序。",
+                )
+            return ResolvedQuery(
+                status="ready", comparison_period=baseline_effective, **details
+            )
         suggestion = (
             "请选择天数相同的相邻自然月或季度。"
             if context.comparison == "previous_period"
@@ -820,3 +928,20 @@ def resolve_comparison(
     return ResolvedQuery(
         status="ready", comparison_period=baseline_effective, **details
     )
+
+
+def calendar_bucket_lengths(
+    period: DateRange, grain: Literal["month", "quarter"]
+) -> list[int]:
+    """Sizes of the successive (possibly partial) calendar buckets in a period."""
+    lengths = []
+    current = period.start
+    while current < period.end:
+        month = current.month if grain == "month" else (current.month - 1) // 3 * 3 + 1
+        boundary = shift_months(
+            date(current.year, month, 1), 1 if grain == "month" else 3
+        )
+        end = min(boundary, period.end)
+        lengths.append((end - current).days)
+        current = end
+    return lengths

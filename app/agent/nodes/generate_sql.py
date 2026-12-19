@@ -49,7 +49,14 @@ async def generate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]
         result = await StrOutputParser().ainvoke(response)
         logger.info(f"生成的SQL：{result}")
         writer({"type": "progress", "step": step, "status": "success"})
-        return {"sql": result}
+        update = {"sql": result}
+        if "case_trace" in state:
+            trace = {**state["case_trace"], "injected": [
+                item["case_id"] for item in packed.payload.get("sql_cases", [])
+            ]}
+            logger.info("SQL case context {}", trace)
+            update["case_trace"] = trace
+        return update
 
     except Exception as e:
         logger.error(f"{step} failed: {e}")

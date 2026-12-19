@@ -1,0 +1,48 @@
+# Retrieval-only held-out labels. These questions must never seed SQL cases.
+queries:
+  - id: gmv_by_seller
+    question: 各卖家贡献的已送达商品销售额是多少
+    columns: [order_items.seller_id, order_items.price, orders.order_status]
+    metrics: [GMV]
+    values: [orders.order_status.delivered]
+  - id: freight_by_state
+    question: 圣保罗买家支付的商品运费
+    columns: [customers.customer_state, order_items.freight_value]
+    metrics: [FREIGHT_AMOUNT]
+    values: [customers.customer_state.SP]
+  - id: delivery
+    question: 里约热内卢买家平均签收耗时
+    columns: [customers.customer_state, orders.order_purchase_timestamp, orders.order_delivered_customer_date]
+    metrics: [AVG_DELIVERY_DAYS]
+    values: [customers.customer_state.RJ]
+  - id: rating
+    question: 商品类别的平均订单评分
+    columns: [products.category_en, order_reviews.review_score]
+    metrics: [AVG_REVIEW_SCORE]
+  - id: payment
+    question: 信用卡付款金额合计
+    columns: [order_payments.payment_type, order_payments.payment_value]
+    metrics: [PAID_AMOUNT]
+    values: [order_payments.payment_type.credit_card]
+  - id: installments
+    question: 巴西银行缴款单支付的订单数量
+    columns: [order_payments.order_id, order_payments.payment_type]
+    metrics: [PAYMENT_ORDERS]
+    values: [order_payments.payment_type.boleto]
+  - id: buyer
+    question: 客单价按买家所在州分析
+    columns: [customers.customer_state, order_financials.merchandise_amount]
+    metrics: [AOV]
+  - id: seller_city
+    question: 按卖家所在城市统计商品件数
+    columns: [sellers.seller_city, order_items.order_item_id]
+    metrics: [UNITS_SOLD]
+  - id: late
+    question: 实际签收日期比预计送达日期晚的订单比例
+    columns: [orders.order_delivered_customer_date, orders.order_estimated_delivery_date, orders.order_status]
+    metrics: [LATE_DELIVERY_RATE]
+  - id: canceled
+    question: 已取消的订单数量
+    columns: [orders.order_id, orders.order_status]
+    metrics: [ORDER_COUNT]
+    values: [orders.order_status.canceled]

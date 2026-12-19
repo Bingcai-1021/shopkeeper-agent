@@ -62,15 +62,25 @@ export type QueryContext = {
   review_score_lt?: number | null;
   order_statuses?: string[];
   payment_types?: string[];
-  comparison?: "previous_year" | "previous_period" | null;
+  comparison?: "previous_year" | "previous_period" | "custom" | null;
+  custom_baseline?: DateRange | null;
   sort?: QuerySort | null;
   limit?: number | null;
   exploration?: string | null;
 };
 
 export type TrendChartSpec = {
-  x: "month";
+  x: QueryDimension;
+  type?: "line" | "bar";
   series: { key: string; label: string }[];
+};
+
+export type ExportSpec = {
+  format: "csv" | "json";
+  result_id: string;
+  row_count: number;
+  truncated: boolean;
+  url?: string;
 };
 
 export type TurnOutcome = {
@@ -84,6 +94,7 @@ export type TurnOutcome = {
   time_coverage?: TimeCoverage;
   comparison_coverage?: TimeCoverage;
   chart?: TrendChartSpec;
+  export?: ExportSpec;
 };
 
 export type Conversation = {
@@ -128,4 +139,5 @@ export type ChatMessage = {
   timeCoverage?: TimeCoverage;
   comparisonCoverage?: TimeCoverage;
   chart?: TrendChartSpec;
+  export?: ExportSpec;
 };

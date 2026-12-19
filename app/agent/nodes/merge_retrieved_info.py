@@ -6,6 +6,8 @@
 后续过滤节点不再关心信息来自哪个检索分支，只处理合并后的表上下文和指标上下文
 """
 
+from dataclasses import replace
+
 from langgraph.runtime import Runtime
 
 from app.agent.context import DataAgentContext
@@ -46,7 +48,7 @@ async def merge_retrieved_info(
         # 三路召回可能命中同一个字段，用 dict 可以自然去重；
         # 后续指标依赖字段和字段取值也都通过 column_id 合并进来。
         retrieved_column_infos_map: dict[str, ColumnInfo] = {
-            retrieved_column_info.id: retrieved_column_info
+            retrieved_column_info.id: replace(retrieved_column_info, examples=list(retrieved_column_info.examples))
             for retrieved_column_info in retrieved_column_infos
         }
 
@@ -61,7 +63,8 @@ async def merge_retrieved_info(
                             relevant_column
                         )
                     )
-                    retrieved_column_infos_map[relevant_column] = column_info
+                    if column_info is not None:
+                        retrieved_column_infos_map[relevant_column] = column_info
 
         # 3. 把字段取值合并回字段 examples
         # 字段取值召回命中的是 column_id + value，例如 dim_region.region_name.华北。
@@ -73,6 +76,8 @@ async def merge_retrieved_info(
                 column_info: ColumnInfo = (
                     await meta_mysql_repository.get_column_info_by_id(column_id)
                 )
+                if column_info is None:
+                    continue
                 retrieved_column_infos_map[column_id] = column_info
             if value not in retrieved_column_infos_map[column_id].examples:
                 retrieved_column_infos_map[column_id].examples.append(value)

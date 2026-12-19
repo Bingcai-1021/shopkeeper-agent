@@ -281,6 +281,14 @@ async def sql_prompt_context(
             required_columns.setdefault(parent, set()).add(parent_key)
             table = parent
 
+    relationships = [
+        {"from": f"{parent}.{parent_key}", "to": f"{child}.{key}",
+         "cardinality": "one_to_many" if child in ("order_items", "order_payments") else
+         "many_to_one" if child in ("products", "sellers", "customers") else "one_to_one"}
+        for child, (key, parent, parent_key) in JOIN_KEYS.items()
+        if child in required_columns and parent in required_columns
+    ]
+
     for table, required in required_columns.items():
         if table not in candidates:
             info = await repository.get_table_info_by_id(table) if repository else None
@@ -310,8 +318,35 @@ async def sql_prompt_context(
         "date_info": state["date_info"],
         "db_info": state["db_info"],
     }
+    if state.get("rag_mode") != "legacy" and relationships:
+        required["join_relationships"] = relationships
+    if state.get("rag_mode") != "legacy":
+        from dataclasses import asdict
+
+        from app.agent.olist_catalog import METRICS
+
+        chosen_metrics = {metric["name"] for metric in state["metric_infos"]}
+        semantics = [
+            {"metric": name, **asdict(definition)}
+            for name, definition in METRICS.items()
+            if definition.metadata in chosen_metrics
+        ]
+        if semantics:
+            required["metric_semantics"] = semantics
     if state.get("sql_instructions"):
         required["sql_instructions"] = state["sql_instructions"]
     if stage == "correct_sql":
         required.update(sql=state["sql"], error=state["error"])
-    return build_prompt_context(stage, stage, required, {"field_examples": examples})
+    optional = {}
+    cases = []
+    for case in state.get("sql_cases", []):
+        if len(cases) >= min(3, app_config.rag.case_limit):
+            break
+        candidate = [*cases, case]
+        if estimate_tokens(_serialize({"sql_cases": candidate})) > app_config.rag.case_token_budget:
+            continue
+        cases = candidate
+    if cases:
+        optional["sql_cases"] = cases
+    optional["field_examples"] = examples
+    return build_prompt_context(stage, stage, required, optional)

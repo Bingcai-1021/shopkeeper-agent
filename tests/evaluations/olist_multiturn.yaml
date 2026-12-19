@@ -423,3 +423,47 @@ groups:
         expect: {status: [unsupported, notice, clarification], intent: unsupported, sql: false}
       - ask: 查询全库所有表记录之间的每一种组合，结果不设上限。
         expect: {status: [unsupported, notice], intent: unsupported, sql: false}
+
+  - id: "24"
+    title: 智能路由路径及避免重复数仓查询
+    repeats: 3
+    turns:
+      - ask: 查询2018年上半年每月商品销售额。
+        expect: {status: ok, intent: new_topic, engine: structured, route_target: structured, sql: true, reference: structured, rows: 6, context: {metrics: [gmv], group_by: [month], period: *h1_2018}}
+      - ask: 刚才哪个月销售额最高？
+        expect: {status: notice, intent: summarize, action: summarize, route_target: historical_result, sql: false}
+      - ask: GMV 如何计算？
+        expect: {status: notice, intent: [knowledge, capabilities], action: [knowledge, capabilities], route_target: knowledge, sql: false}
+      - ask: 新查2018年上半年圣保罗买家的已送达订单里，商品销售额最高的5个卖家。
+        expect: {status: ok, intent: explore, engine: rag, route_target: rag, sql: true, reference: seller_ranking, rows: 5, context: {period: *h1_2018, customer_states: [SP], limit: 5}}
+      - ask: 重新开始查询。
+        expect: {status: notice, intent: reset, action: reset, route_target: control, sql: false}
+      - ask: 查一下订单数量。
+        expect: {status: clarification, intent: clarify, route_target: clarification, sql: false}
+
+  - id: "25"
+    title: 标准化工具组合及历史结果复用
+    repeats: 3
+    turns:
+      - ask: 查询2018年上半年每月商品销售额，计算这些月份销售额的平均值，并导出原始查询结果为CSV。
+        expect: {status: ok, intent: new_topic, route_target: structured, sql: true, reference: structured, rows: 6, tools: [query_data, calculate_statistics, export_data], export_format: csv, context: {metrics: [gmv], group_by: [month], period: *h1_2018}}
+      - ask: 根据第一次查询结果，计算这六个月的销售额合计。
+        expect: {status: notice, intent: summarize, action: summarize, sql: false, tools: [retrieve_history, calculate_statistics], reference: prior_results, statistic: sum}
+      - ask: 把第一次查询的原始数据导出成JSON。
+        expect: {status: notice, intent: export, action: export, sql: false, tools: [retrieve_history, export_data], export_format: json, replay: 1}
+      - ask: GMV 如何计算？
+        expect: {status: notice, intent: knowledge, route_target: knowledge, sql: false, tools: [get_metric_definition]}
+
+  - id: "26"
+    family: heldout_dynamic_ranking
+    title: 动态维度RAG及独立数仓对账
+    repeats: 3
+    turns:
+      - ask: 查询2018年第二季度，只看圣保罗州买家，按卖家ID统计已送达商品销售额最高的5名。
+        expect: {status: ok, intent: explore, engine: rag, sql: true, route_target: rag, rows: 5, reference: dynamic_ranking, reference_context: {metrics: [gmv], group_by: [seller_id], period: *q2_2018, customer_states: [SP], state_mode: include, sort: {metric: gmv, direction: desc, by: value}, limit: 5}, context: {period: *q2_2018, customer_states: [SP], dynamic_dimension: seller_id, limit: 5, sort: {metric: gmv, direction: desc, by: value}}}
+      - ask: 查询2018年第一季度，按卖家所在城市统计已送达商品销售额，取销售额最高的5名。
+        new_session: true
+        expect: {status: ok, intent: explore, engine: rag, sql: true, route_target: rag, rows: 5, reference: dynamic_ranking, reference_context: {metrics: [gmv], group_by: [seller_city], period: {start: "2018-01-01", end: "2018-04-01"}, customer_states: [], state_mode: null, sort: {metric: gmv, direction: desc, by: value}, limit: 5}, context: {period: {start: "2018-01-01", end: "2018-04-01"}, dynamic_dimension: seller_city, limit: 5, sort: {metric: gmv, direction: desc, by: value}}}
+      - ask: 查询2017年第四季度，按买家所在城市统计订单数量，取订单数量最高的5名。
+        new_session: true
+        expect: {status: ok, intent: explore, engine: rag, sql: true, route_target: rag, rows: 5, reference: dynamic_ranking, reference_context: {metrics: [order_count], group_by: [customer_city], period: {start: "2017-10-01", end: "2018-01-01"}, customer_states: [], state_mode: null, sort: {metric: order_count, direction: desc, by: value}, limit: 5}, context: {period: {start: "2017-10-01", end: "2018-01-01"}, dynamic_dimension: customer_city, limit: 5, sort: {metric: order_count, direction: desc, by: value}}}

@@ -54,9 +54,11 @@ DIMENSIONS = {
     "month": "DATE_FORMAT(o.purchased, '%Y-%m')",
     "quarter": "CONCAT(YEAR(o.purchased), '-Q', QUARTER(o.purchased))",
     "customer_state": "o.customer_state",
+    "customer_city": "o.customer_city",
     "product_category": "o.product_category",
     "seller_state": "o.seller_state",
     "seller_id": "o.seller_id",
+    "seller_city": "o.seller_city",
     "payment_type": "o.payment_type",
 }
 ITEM_GROUPS = {
@@ -66,6 +68,7 @@ ITEM_GROUPS = {
     ),
     "seller_state": ("s.seller_state", "JOIN sellers s ON s.seller_id = i.seller_id"),
     "seller_id": ("i.seller_id", ""),
+    "seller_city": ("s.seller_city", "JOIN sellers s ON s.seller_id = i.seller_id"),
 }
 
 
@@ -222,7 +225,7 @@ async def _query_rows(session, context: dict, bounds: tuple[date, date]) -> list
 
     ctes = [
         f"""scoped_orders AS (
-            SELECT o.order_id, o.order_status, c.customer_state,
+            SELECT o.order_id, o.order_status, c.customer_state, c.customer_city,
                    o.order_purchase_timestamp AS purchased,
                    o.order_delivered_customer_date AS actual,
                    o.order_estimated_delivery_date AS estimated

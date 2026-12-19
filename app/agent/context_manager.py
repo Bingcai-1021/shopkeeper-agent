@@ -192,7 +192,7 @@ class ContextManager:
     ) -> TaskContext:
         effective = delta
         if (
-            effective.intent == "reference"
+            effective.intent in ("reference", "visualize", "analysis", "summarize", "export")
             and effective.reference is None
             and intent.history_match is not None
         ):

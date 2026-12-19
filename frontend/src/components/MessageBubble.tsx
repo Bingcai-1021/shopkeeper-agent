@@ -6,6 +6,7 @@ import { Bot, Copy, UserRound } from "lucide-react";
 import { ResultTable, dimensionLabels, metricLabel } from "./ResultTable";
 import { StepRail } from "./StepRail";
 import { TrendChart } from "./TrendChart";
+import { exportDownloadUrl } from "../lib/agentApi";
 import { cn, formatTime, toClipboardText } from "../lib/format";
 import type { ChatMessage, DateRange, QueryContext, QuerySort } from "../types/agent";
 
@@ -21,6 +22,7 @@ const fieldLabels: Record<DisplayedCondition, string> = {
   order_statuses: "订单状态",
   payment_types: "支付方式筛选",
   comparison: "对比",
+  custom_baseline: "请求对照期",
   sort: "排序",
   limit: "结果行数",
   exploration: "分析目标",
@@ -87,7 +89,8 @@ function QueryConditions({ context, changed, pending }: {
       : changed?.includes("payment_types") ? "不限支付方式" : "",
     comparison: context.comparison === "previous_period"
       ? "环比"
-      : context.comparison === "previous_year" ? "同比" : changed?.includes("comparison") ? "仅本期" : "",
+      : context.comparison === "previous_year" ? "同比" : context.comparison === "custom" ? "自定义对比" : changed?.includes("comparison") ? "仅本期" : "",
+    custom_baseline: context.custom_baseline ? formatPeriod(context.custom_baseline) : "",
     sort: sort
       ? `${metricLabel(sort.metric, false)}${sortLabels[sort.by]}${sort.direction === "asc" ? "升序" : "降序"}`
       : changed?.includes("sort") ? "默认顺序" : "",
@@ -196,6 +199,12 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
             </p>
           )}
           {message.chart && <TrendChart data={message.result} spec={message.chart} />}
+          {message.export?.url && (
+            <a className="mt-3 inline-block rounded border border-moss/35 px-3 py-2 text-sm text-moss"
+              href={exportDownloadUrl(message.export.url)} download>
+              下载 {message.export.format.toUpperCase()}（{message.export.row_count} 行{message.export.truncated ? "，已截取" : ""}）
+            </a>
+          )}
           {!isUser && message.result !== undefined && <ResultTable data={message.result} />}
           {message.resultId && <p className="mt-2 break-all text-xs text-ink/55">结果编号 {message.resultId}</p>}
 

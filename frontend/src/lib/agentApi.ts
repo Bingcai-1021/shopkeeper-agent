@@ -6,6 +6,10 @@ import type { AgentEvent, Conversation, ConversationSummary } from "../types/age
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, "") ?? "";
 
+export function exportDownloadUrl(path: string) {
+  return `${API_BASE_URL}${path}`;
+}
+
 type QueryOptions = {
   signal?: AbortSignal;
   onEvent: (event: AgentEvent) => void;

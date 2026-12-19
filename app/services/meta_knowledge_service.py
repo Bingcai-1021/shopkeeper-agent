@@ -25,6 +25,7 @@ from app.entities.column_metric import ColumnMetric
 from app.entities.metric_info import MetricInfo
 from app.entities.table_info import TableInfo
 from app.entities.value_info import ValueInfo
+from app.repositories.es.metadata_es_repository import MetadataESRepository
 from app.repositories.es.value_es_repository import ValueESRepository
 from app.repositories.mysql.dw.dw_mysql_repository import DWMySQLRepository
 from app.repositories.mysql.meta.meta_mysql_repository import MetaMySQLRepository
@@ -54,6 +55,7 @@ class MetaKnowledgeService:
         self.embedding_client: HuggingFaceEndpointEmbeddings = embedding_client
         # 字段值全文索引的写入统一交给 ES Repository
         self.value_es_repository: ValueESRepository = value_es_repository
+        self.metadata_es_repository = MetadataESRepository(value_es_repository.client)
         # 指标向量集合和字段向量集合分开管理，便于后续按对象类型独立召回
         self.metric_qdrant_repository: MetricQdrantRepository = metric_qdrant_repository
 
@@ -139,7 +141,7 @@ class MetaKnowledgeService:
         ids = [point["id"] for point in points]
         payloads = [point["payload"] for point in points]
 
-        await self.column_qdrant_repository.upsert(ids, embeddings, payloads)
+        await self.column_qdrant_repository.upsert(ids, embeddings, payloads, replace_existing=True)
 
     async def _save_value_info_to_es(
         self, meta_config: MetaConfig, column_infos: list[ColumnInfo]
@@ -166,7 +168,7 @@ class MetaKnowledgeService:
                 current_values_infos = [
                     ValueInfo(
                         id=f"{column_info.id}.{current_column_value}",
-                        value=current_column_value,
+                        value=str(current_column_value),
                         column_id=column_info.id,
                     )
                     for current_column_value in current_column_values
@@ -174,18 +176,24 @@ class MetaKnowledgeService:
                 ]
                 value_infos.extend(current_values_infos)
 
-        await self.value_es_repository.index(value_infos)
+        # A configured column with an empty value set (or newly disabled sync)
+        # still needs its previously indexed values invalidated.
+        await self.value_es_repository.index(
+            value_infos, replace_columns=set(column2sync)
+        )
 
     def _build_metric_infos(self, metrics: list[MetricConfig]) -> list[MetricInfo]:
         """从指标配置生成可持久化和召回的指标信息"""
         metric_infos: list[MetricInfo] = []
 
         for metric in metrics:
-            relevant_columns = (
-                [metric.semantics.aggregation.column]
-                if metric.semantics is not None
-                else metric.relevant_columns
-            )
+            relevant_columns = list(metric.relevant_columns)
+            if metric.semantics is not None:
+                relevant_columns.extend([
+                    metric.semantics.aggregation.column,
+                    metric.semantics.time_column,
+                ])
+            relevant_columns = list(dict.fromkeys(relevant_columns))
             # MetricInfo 表达指标本身，当前直接用指标名作为稳定业务 id
             metric_info = MetricInfo(
                 id=metric.name,
@@ -245,6 +253,7 @@ class MetaKnowledgeService:
         async with self.meta_mysql_repository.session.begin():
             await self.meta_mysql_repository.upsert_metrics(metric_infos, column_metrics)
             await self.metric_qdrant_repository.upsert(*points, replace_existing=True)
+        await self.metadata_es_repository.index("metric", metric_infos)
         logger.info(f"已同步指标元数据和向量索引：{len(metric_infos)} 项")
 
     async def build(self, config_path: Path, *, metrics_only: bool = False):
@@ -269,6 +278,11 @@ class MetaKnowledgeService:
             logger.info("保存表信息和字段信息到 Meta MySQL")
             # 对字段信息建立向量索引
             await self._save_column_info_to_qdrant(column_infos)
+            await self.metadata_es_repository.index(
+                "column", column_infos,
+                table_context={table.name: f"{table.name} {table.description}" for table in meta_config.tables},
+                replace_tables=True,
+            )
             logger.info("为字段信息建立向量索引")
             # 对指定的维度字段取值建立全文索引
             await self._save_value_info_to_es(meta_config, column_infos)

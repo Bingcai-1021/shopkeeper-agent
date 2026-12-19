@@ -12,6 +12,7 @@ from fastapi import Depends
 from langchain_huggingface import HuggingFaceEndpointEmbeddings
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.sql_cases import SQLCaseRetriever
 from app.clients.embedding_client_manager import embedding_client_manager
 from app.clients.es_client_manager import es_client_manager
 from app.clients.mysql_client_manager import (
@@ -19,11 +20,15 @@ from app.clients.mysql_client_manager import (
     meta_mysql_client_manager,
 )
 from app.clients.qdrant_client_manager import qdrant_client_manager
+from app.conf.app_config import app_config
+from app.repositories.es.sql_case_es_repository import SQLCaseESIndex
 from app.repositories.es.value_es_repository import ValueESRepository
 from app.repositories.mysql.dw.dw_mysql_repository import DWMySQLRepository
 from app.repositories.mysql.meta.meta_mysql_repository import MetaMySQLRepository
+from app.repositories.mysql.meta.sql_case_repository import SQLCaseRepository
 from app.repositories.qdrant.column_qdrant_repository import ColumnQdrantRepository
 from app.repositories.qdrant.metric_qdrant_repository import MetricQdrantRepository
+from app.repositories.qdrant.sql_case_qdrant_repository import SQLCaseQdrantIndex
 from app.services.query_service import QueryService
 
 
@@ -108,4 +113,13 @@ async def get_query_service(
         column_qdrant_repository=column_qdrant_repository,
         metric_qdrant_repository=metric_qdrant_repository,
         value_es_repository=value_es_repository,
+        sql_case_retriever=SQLCaseRetriever(
+            SQLCaseRepository(meta_mysql_client_manager.session_factory),
+            embedding_client,
+            qdrant=SQLCaseQdrantIndex(
+                qdrant_client_manager.client, embedding_size=app_config.qdrant.embedding_size
+            ),
+            es=SQLCaseESIndex(es_client_manager.client),
+            timeout=app_config.rag.case_timeout,
+        ),
     )

@@ -19,6 +19,7 @@ from app.clients.mysql_client_manager import (
 from app.clients.qdrant_client_manager import qdrant_client_manager
 from app.models.base import Base
 from app.repositories.mysql.meta.conversation_repository import CONVERSATION_TABLES
+from app.repositories.mysql.meta.sql_case_repository import SQL_CASE_TABLES
 
 
 @asynccontextmanager
@@ -34,7 +35,7 @@ async def lifespan(app: FastAPI):
 
     try:
         async with meta_mysql_client_manager.engine.begin() as connection:
-            await connection.run_sync(Base.metadata.create_all, tables=CONVERSATION_TABLES)
+            await connection.run_sync(Base.metadata.create_all, tables=(*CONVERSATION_TABLES, *SQL_CASE_TABLES))
         yield
     finally:
         await qdrant_client_manager.close()

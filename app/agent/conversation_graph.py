@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Literal, NotRequired, TypedDict
-from uuid import uuid4
 
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
@@ -16,6 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.context_budget import ContextBudget, invoke_model
 from app.agent.context_models import IntentContext, TaskContext
+from app.agent.knowledge_answer import (
+    contextual_definition_question,
+    exact_definition_question,
+)
 from app.agent.llm import llm
 from app.agent.olist_catalog import prompt_catalog
 from app.agent.query_context import (
@@ -25,23 +28,25 @@ from app.agent.query_context import (
     QueryContext,
     QueryDelta,
     ResolvedQuery,
-    ResultById,
     ResultReference,
     normalize_delta,
     resolve_query,
 )
+from app.agent.query_router import QueryRouter, RouteDecision
 from app.agent.turn_actions import (
-    compare_rows,
+    comparison_label,
+    comparison_notice,
     describe_comparison,
-    rank_rows,
     replay_result,
-    summarize_result,
 )
 from app.conf.app_config import app_config
 from app.core.log import logger
 from app.prompt.prompt_loader import load_prompt
 from app.repositories.mysql.dw.olist_query import compile_query
 from app.repositories.mysql.dw.scoped_olist_query import InvalidExploration
+from app.tools.business_tools import build_registry, metric_records
+from app.tools.executor import ToolExecutionError, ToolExecutor
+from app.tools.schemas import ToolContext, ToolPlan, ToolStep
 
 Resolver = Callable[..., Awaitable[QueryDelta]]
 
@@ -58,6 +63,7 @@ class TurnState(TypedDict):
     delta: NotRequired[QueryDelta]
     resolved: NotRequired[ResolvedQuery]
     outcome: NotRequired[dict]
+    route: NotRequired[RouteDecision]
 
 
 class TurnRuntime(TypedDict):
@@ -67,11 +73,99 @@ class TurnRuntime(TypedDict):
     context_manager: NotRequired[object]
     turn: NotRequired[object]
     respond: NotRequired[Callable[[str, QueryContext, list[dict], str], Awaitable[str]]]
+    lookup_knowledge: NotRequired[Callable[[str], Awaitable[dict | None]]]
     explore: NotRequired[
         Callable[
             [QueryContext, Callable[[dict], None]], Awaitable[tuple[list[dict], dict]]
         ]
     ]
+    tool_executor: NotRequired[ToolExecutor]
+
+
+def tools_for(state: TurnState, runtime: Runtime[TurnRuntime]) -> ToolExecutor:
+    executor = runtime.context.get("tool_executor")
+    if executor is None:
+        turn = runtime.context.get("turn")
+        executor = ToolExecutor(
+            build_registry(),
+            ToolContext(
+                owner=getattr(turn, "owner", None),
+                conversation_id=getattr(turn, "conversation_id", None),
+                warehouse=runtime.context.get("warehouse"),
+                dependencies={
+                    "run_plan": run_plan,
+                    "explore": runtime.context.get("explore"),
+                    "load_result": runtime.context.get("load_result"),
+                    "lookup_knowledge": runtime.context.get("lookup_knowledge"),
+                    "context_manager": runtime.context.get("context_manager"),
+                    "recent": state.get("recent", []),
+                    "emit": runtime.stream_writer,
+                },
+            ),
+        )
+        runtime.context["tool_executor"] = executor
+    return executor
+
+
+async def post_actions(
+    outcome: dict, delta: QueryDelta, executor: ToolExecutor
+) -> dict:
+    if not delta.post_actions or outcome.get("status") not in ("ok", "empty"):
+        return outcome
+    source = dict(outcome)
+    steps = []
+    for action in delta.post_actions:
+        if action.op == "statistics":
+            steps.append(
+                ToolStep(
+                    id="statistics",
+                    tool="calculate_statistics",
+                    arguments={
+                        "source": source,
+                        "statistic": action.statistic,
+                        "metric": action.metric,
+                        "share_value": action.share_value,
+                    },
+                )
+            )
+        elif action.op == "chart":
+            steps.append(
+                ToolStep(
+                    id="chart",
+                    tool="generate_chart",
+                    arguments={
+                        "source": source,
+                        "chart_type": action.chart_type,
+                    },
+                )
+            )
+    for action in delta.post_actions:
+        if action.op == "export":
+            steps.append(
+                ToolStep(
+                    id="export",
+                    tool="export_data",
+                    arguments={
+                        "source": source,
+                        "format": action.format,
+                    },
+                    depends_on=[step.id for step in steps],
+                )
+            )
+    try:
+        results = await executor.execute_plan(ToolPlan(steps=steps))
+    except ToolExecutionError as error:
+        outcome["tool_error"] = {"code": error.code, "message": error.message}
+        outcome["message"] += "\n查询已完成，后续工具执行失败。"
+        return outcome
+    for result in results.values():
+        detail = result.outcome
+        for key in ("derived", "chart", "export"):
+            if key in detail:
+                outcome[key] = detail[key]
+        if detail.get("message"):
+            outcome["message"] += "\n" + detail["message"]
+    return outcome
 
 
 async def interpret_query(
@@ -82,6 +176,12 @@ async def interpret_query(
     recent: list[dict] | None = None,
     intent_context: IntentContext | None = None,
 ) -> QueryDelta:
+    if query.strip().rstrip("。！!").strip() in ("重新开始查询", "清空当前查询条件"):
+        return QueryDelta(intent="reset")
+    if exact_definition_question(query):
+        return QueryDelta(intent="knowledge")
+    if query.strip().rstrip("。！!").strip() in ("你好", "您好", "嗨"):
+        return QueryDelta(intent="chat")
     options = {"response_format": {"type": "json_object"}}
     if app_config.llm.base_url.rstrip("/") == "https://api.deepseek.com":
         options["extra_body"] = {"thinking": {"type": "disabled"}}
@@ -97,9 +197,7 @@ async def interpret_query(
         required["context"] = intent_context.context.model_dump(mode="json")
         required["awaiting_clarification"] = intent_context.awaiting_clarification
         if intent_context.active_plan is not None:
-            required["active_plan"] = intent_context.active_plan.model_dump(
-                mode="json"
-            )
+            required["active_plan"] = intent_context.active_plan.model_dump(mode="json")
         if intent_context.pending_plan is not None:
             required["pending_plan"] = intent_context.pending_plan.model_dump(
                 mode="json"
@@ -129,6 +227,19 @@ async def interpret_query(
         message.content if isinstance(message.content, str) else ""
     )
     normalized = normalize_delta(query, delta)
+    active_plan = (
+        intent_context.active_plan
+        if intent_context and intent_context.active_plan
+        else previous
+    )
+    if (
+        normalized.intent == "knowledge"
+        and (active_plan.metrics or active_plan.exploration)
+        and contextual_definition_question(query)
+    ):
+        # Preserve the existing action for explaining the active task; the
+        # router still answers registered definitions directly without SQL.
+        normalized = normalized.model_copy(update={"intent": "capabilities"})
     if normalized.intent != delta.intent:
         logger.info(
             "按必需维度和日期条件调整意图 {} → {}", delta.intent, normalized.intent
@@ -196,16 +307,37 @@ async def resolve_node(state: TurnState, runtime: Runtime[TurnRuntime]):
     task = state.get("task_context")
     previous = task.previous if task is not None else state["previous"]
     if delta.reference is not None:
-        source = await runtime.context["load_result"](delta.reference)
-        if source is None:
+        try:
+            source = (
+                await tools_for(state, runtime).execute(
+                    "retrieve_history", {"reference": delta.reference}
+                )
+            ).source
+        except ToolExecutionError as error:
             return {
                 "outcome": {
-                    "status": "notice",
-                    "message": "找不到指定的历史查询，请确认查询序号或结果编号。",
+                    "status": "error",
+                    "error_code": error.code,
+                    "message": error.message,
                 }
+            }
+        if source is None:
+            return {
+                "route": RouteDecision(
+                    intent=delta.intent,
+                    target="clarification",
+                    reason_code="history_reference_not_found",
+                    reason="需要确认引用的历史查询。",
+                ),
+                "outcome": {
+                    "status": "notice",
+                    "error_code": "historical_result_unavailable",
+                    "message": "找不到指定的历史查询，请确认查询序号或结果编号。",
+                },
             }
         previous = QueryContext.model_validate(source["context"])
     resolved = resolve_query(delta, previous, state["as_of"])
+    decision = QueryRouter.select_query(delta, resolved)
     logger.info(
         "会话查询计划 intent={} delta={} plan={}",
         delta.intent,
@@ -216,8 +348,22 @@ async def resolve_node(state: TurnState, runtime: Runtime[TurnRuntime]):
         {"type": "progress", "step": "校验查询条件", "status": "success"}
     )
     if resolved.status != "ready":
-        return {"resolved": resolved, "outcome": resolved.model_dump(mode="json")}
-    return {"resolved": resolved}
+        return {
+            "resolved": resolved,
+            "route": decision,
+            "outcome": resolved.model_dump(mode="json"),
+        }
+    if decision.target == "unsupported":
+        return {
+            "resolved": resolved,
+            "route": decision,
+            "outcome": {
+                "status": "unsupported",
+                "message": decision.reason,
+                "error_code": decision.reason_code,
+            },
+        }
+    return {"resolved": resolved, "route": decision}
 
 
 async def run_plan(
@@ -253,77 +399,109 @@ async def run_plan(
 
 
 async def execute_node(state: TurnState, runtime: Runtime[TurnRuntime]):
-    resolved = state["resolved"]
-    context = resolved.context
-    coverage = resolved.time_coverage
-    execution_context = context.model_copy(update={"period": coverage.effective_period})
-    warehouse = runtime.context["warehouse"]
-    writer = runtime.stream_writer
-    comparison_label = "环比" if context.comparison == "previous_period" else "同比"
-    step = (
-        "检索业务口径"
-        if context.exploration
-        else f"执行{comparison_label}查询"
-        if resolved.comparison_period
-        else "执行SQL"
-    )
-    writer({"type": "progress", "step": step, "status": "running"})
-    if context.exploration:
-        try:
-            output, proof = await runtime.context["explore"](execution_context, writer)
-        except InvalidExploration:
-            writer({"type": "progress", "step": step, "status": "error"})
+    try:
+        return await execute_query(state, runtime)
+    except ToolExecutionError as error:
+        cause = error.__cause__
+        if isinstance(cause, DBAPIError):
+            return query_error(state, cause)
+        if isinstance(cause, InvalidExploration):
             return {
                 "outcome": {
                     "status": "error",
                     "error_code": "invalid_exploration_sql",
-                    "message": "生成的分析查询未通过校验。请尝试缩小问题范围，或指定一个指标及分组。",
+                    "message": "生成的分析查询未通过校验。请缩小问题范围。",
                 }
             }
-        output = json.loads(json.dumps(output, default=str))
-    else:
-        try:
-            output, proof = await run_plan(warehouse, execution_context)
-        except DBAPIError as error:
-            details = error.orig.args if error.orig is not None else ()
-            if (
-                details
-                and details[0] == 1146
-                and "avg_review_score" in context.metrics
-                and "order_reviews" in str(error.orig)
-            ):
-                writer({"type": "progress", "step": step, "status": "error"})
-                return {
-                    "outcome": {
-                        "status": "error",
-                        "error_code": "review_data_unavailable",
-                        "message": "当前数仓缺少订单评价表。需要先补录 Olist 订单评价数据，再查询评分。",
-                    }
-                }
-            raise
+        return {
+            "outcome": {
+                "status": "error",
+                "error_code": error.code,
+                "message": error.message,
+            }
+        }
+    except DBAPIError as error:
+        return query_error(state, error)
+    except TimeoutError:
+        return {
+            "outcome": {
+                "status": "error",
+                "error_code": "query_timeout",
+                "message": "本轮查询超时，请缩小查询范围后重试。",
+            }
+        }
+
+
+def query_error(state: TurnState, error: DBAPIError):
+    details = error.orig.args if error.orig is not None else ()
+    code = details[0] if details else None
+    if (
+        code == 1146
+        and "avg_review_score" in state["resolved"].context.metrics
+        and "order_reviews" in str(error.orig)
+    ):
+        return {
+            "outcome": {
+                "status": "error",
+                "error_code": "review_data_unavailable",
+                "message": "当前数仓缺少订单评价表。需要先补录 Olist 订单评价数据，再查询评分。",
+            }
+        }
+    unavailable = code in (1040, 1042, 1045, 2002, 2003, 2006, 2013)
+    logger.warning("Query engine failed code={} route={}", code, state.get("route"))
+    return {
+        "outcome": {
+            "status": "error",
+            "error_code": "warehouse_unavailable"
+            if unavailable
+            else "warehouse_query_failed",
+            "message": "数仓暂不可用，请稍后重试。"
+            if unavailable
+            else "数仓查询执行失败，请检查查询条件或数据状态。",
+        }
+    }
+
+
+async def execute_query(state: TurnState, runtime: Runtime[TurnRuntime]):
+    resolved = state["resolved"]
+    context = resolved.context
+    coverage = resolved.time_coverage
+    writer = runtime.stream_writer
+    decision = state.get("route") or QueryRouter.select_query(state["delta"], resolved)
+    by_rag = decision.target == "rag"
+    label = comparison_label(context)
+    step = (
+        "检索业务口径"
+        if by_rag
+        else f"执行{label}查询"
+        if resolved.comparison_period
+        else "执行SQL"
+    )
+    writer({"type": "progress", "step": step, "status": "running"})
+    executor = tools_for(state, runtime)
+    tool_output = await executor.execute(
+        "compare_data" if resolved.comparison_period else "query_data",
+        {"plan": resolved, "as_of": state["as_of"]},
+    )
+    output, proof = tool_output.rows, tool_output.proof
     outcome = {
         **proof,
         "context": context.model_dump(mode="json"),
         "time_coverage": coverage.model_dump(mode="json"),
         "changed": resolved.changed,
-        "result_id": str(uuid4()),
+        "result_id": tool_output.result_id,
     }
     task = state.get("task_context")
     if task is not None and task.applied_preferences:
         outcome["applied_preferences"] = list(task.applied_preferences)
     if resolved.comparison_period:
-        baseline = context.model_copy(update={"period": resolved.comparison_period})
-        previous, baseline_proof = await run_plan(warehouse, baseline)
-        output = rank_rows(
-            context, compare_rows(execution_context, output, previous, baseline.period)
-        )
         outcome.update(
             {
                 "comparison_period": resolved.comparison_period.model_dump(mode="json"),
                 "comparison_coverage": resolved.comparison_coverage.model_dump(
                     mode="json"
                 ),
-                "comparison_query": baseline_proof,
+                "comparison_query": tool_output.comparison_query,
             }
         )
     outcome["data"] = [
@@ -339,7 +517,7 @@ async def execute_node(state: TurnState, runtime: Runtime[TurnRuntime]):
     ]
     outcome["status"] = "ok" if output else "empty"
     outcome["message"] = (
-        f"返回 {len(output)} 行{comparison_label if resolved.comparison_period else ''}结果。"
+        f"返回 {len(output)} 行{label if resolved.comparison_period else ''}结果。"
         if output
         else "未找到符合查询和排序条件的数据。"
     )
@@ -358,51 +536,116 @@ async def execute_node(state: TurnState, runtime: Runtime[TurnRuntime]):
         outcome["message"] += "\n" + PARTIAL_COVERAGE_NOTICE
     if state["delta"].explain and resolved.comparison_period:
         outcome["message"] += "\n" + describe_comparison(outcome)
+    elif resolved.comparison_period:
+        notice = comparison_notice(context, resolved.comparison_period)
+        if notice:
+            outcome["message"] += "\n" + notice
     writer({"type": "progress", "step": step, "status": "success"})
-    return {"outcome": outcome}
+    return {"outcome": await post_actions(outcome, state["delta"], executor)}
 
 
 async def result_node(state: TurnState, runtime: Runtime[TurnRuntime]):
     delta = state["delta"]
     step = "读取会话结果"
     runtime.stream_writer({"type": "progress", "step": step, "status": "running"})
-    load_result = runtime.context["load_result"]
-    source = await load_result(delta.reference or "latest")
-    if (
-        delta.intent == "visualize"
-        and delta.full_result
-        and source
-        and source["context"].get("limit") is not None
-    ):
-        comparable = {
-            key: value
-            for key, value in source["context"].items()
-            if key not in ("sort", "limit")
-        }
-        for entry in reversed(state.get("recent", [])):
-            plan = entry.get("context") or {}
-            result_id = entry.get("result_id")
-            if (
-                result_id
-                and plan.get("limit") is None
-                and {
-                    key: value
-                    for key, value in plan.items()
-                    if key not in ("sort", "limit")
+    executor = tools_for(state, runtime)
+    try:
+        source = (
+            await executor.execute(
+                "retrieve_history",
+                {
+                    "reference": delta.reference or "latest",
+                    "full_result": delta.full_result,
+                },
+            )
+        ).source
+        if not source:
+            return {
+                "outcome": {
+                    "status": "notice",
+                    "message": "找不到符合要求的历史结果，请确认查询编号或先完成对应查询。",
+                    "error_code": "historical_result_unavailable",
                 }
-                == comparable
-            ):
-                source = await load_result(ResultById(result_id=result_id))
-                break
+            }
+        if delta.intent in ("summarize", "analysis"):
+            result = await executor.execute(
+                "calculate_statistics",
+                {
+                    "source": source,
+                    "statistic": delta.statistic or "comparison",
+                    "metric": delta.statistic_metric,
+                    "share_value": delta.share_value,
+                },
+            )
+            outcome = result.outcome
+        elif delta.intent == "visualize":
+            outcome = (
+                await executor.execute(
+                    "generate_chart",
+                    {
+                        "source": source,
+                        "chart_type": delta.chart_type,
+                    },
+                )
+            ).outcome
+        elif delta.intent == "export":
+            outcome = (
+                await executor.execute(
+                    "export_data",
+                    {
+                        "source": source,
+                        "format": delta.export_format or "csv",
+                    },
+                )
+            ).outcome
         else:
-            source = None
-    outcome = (
-        summarize_result(source, delta.statistic)
-        if delta.intent == "summarize"
-        else replay_result(delta.intent, source)
-    )
+            outcome = await post_actions(
+                replay_result("reference", source), delta, executor
+            )
+    except ToolExecutionError as error:
+        runtime.stream_writer({"type": "progress", "step": step, "status": "error"})
+        return {
+            "outcome": {
+                "status": "error",
+                "error_code": error.code,
+                "message": error.message,
+            }
+        }
     runtime.stream_writer({"type": "progress", "step": step, "status": "success"})
     return {"outcome": outcome}
+
+
+async def knowledge_node(state: TurnState, runtime: Runtime[TurnRuntime]):
+    executor = tools_for(state, runtime)
+    tool = (
+        "get_metric_definition" if metric_records(state["query"]) else "search_metadata"
+    )
+    try:
+        answer = await executor.execute(tool, {"question": state["query"]})
+    except ToolExecutionError as error:
+        return {
+            "outcome": {
+                "status": "error",
+                "error_code": error.code,
+                "message": error.message,
+            }
+        }
+    if not answer.message:
+        return {
+            "outcome": {
+                "status": "notice",
+                "action": state["delta"].intent,
+                "message": "暂未找到对应的业务定义，请明确指标、表名或字段名。",
+                "error_code": "knowledge_not_found",
+            }
+        }
+    return {
+        "outcome": {
+            "status": "notice",
+            "action": state["delta"].intent,
+            **answer.model_dump(mode="json"),
+        }
+    }
 
 
 async def answer_chat(
@@ -412,6 +655,8 @@ async def answer_chat(
     intent: str,
     intent_context: IntentContext | None = None,
 ) -> str:
+    if query.strip().rstrip("。！!").strip() in ("你好", "您好", "嗨"):
+        return "你好，我可以帮你查询 Olist 电商数据、解释业务指标或继续之前的分析。"
     options = {}
     if app_config.llm.base_url.rstrip("/") == "https://api.deepseek.com":
         options["extra_body"] = {"thinking": {"type": "disabled"}}
@@ -428,8 +673,7 @@ async def answer_chat(
             "summary": intent_context.summary,
             "catalog": intent_context.catalog,
             "preferences": [
-                item.model_dump(mode="json")
-                for item in intent_context.preferences
+                item.model_dump(mode="json") for item in intent_context.preferences
             ],
             "historical_candidates": intent_context.historical_candidates,
         }
@@ -545,21 +789,45 @@ def control_node(state: TurnState):
 
 def route_intent(
     state: TurnState,
-) -> Literal["resolve", "result", "chat", "control", "__end__"]:
+) -> Literal["resolve", "result", "knowledge", "chat", "control", "finalize_route"]:
     if "outcome" in state:
-        return END
-    intent = state["delta"].intent
-    if intent in ("reference", "visualize", "analysis", "summarize"):
-        return "result"
-    if intent in ("chat", "capabilities"):
-        return "chat"
-    if intent in ("reset", "preference", "forget"):
-        return "control"
-    return "resolve"
+        return "finalize_route"
+    return QueryRouter.task_node(state["delta"], state["query"])
 
 
-def next_node(state: TurnState) -> Literal["execute", "__end__"]:
-    return "execute" if "outcome" not in state else END
+def next_node(state: TurnState) -> Literal["execute", "finalize_route"]:
+    return "execute" if "outcome" not in state else "finalize_route"
+
+
+def finalize_route(state: TurnState, runtime: Runtime[TurnRuntime]):
+    outcome = dict(state["outcome"])
+    decision = state.get("route")
+    if decision is None:
+        delta = state.get("delta")
+        decision = (
+            QueryRouter().select_task(delta, state["query"])
+            if delta
+            else RouteDecision(
+                intent="unknown",
+                target="unsupported",
+                reason_code="intent_unavailable",
+                reason="意图识别未得到有效结果。",
+            )
+        )
+    outcome["route"] = decision.model_dump(mode="json")
+    executor = runtime.context.get("tool_executor")
+    if executor is not None:
+        outcome["tool_trace"] = list(executor.trace)
+        for entry in executor.trace:
+            logger.info("Tool execution {}", entry)
+    logger.info(
+        "Query route={} reason={} status={} error_code={}",
+        decision.target,
+        decision.reason_code,
+        outcome["status"],
+        outcome.get("error_code"),
+    )
+    return {"route": decision, "outcome": outcome}
 
 
 builder = StateGraph(TurnState, context_schema=TurnRuntime)
@@ -570,12 +838,16 @@ builder.add_node("execute", execute_node)
 builder.add_node("result", result_node)
 builder.add_node("control", control_node)
 builder.add_node("chat", chat_node)
+builder.add_node("knowledge", knowledge_node)
+builder.add_node("finalize_route", finalize_route)
 builder.add_edge(START, "recognize_intent")
 builder.add_edge("recognize_intent", "build_task_context")
 builder.add_conditional_edges("build_task_context", route_intent)
 builder.add_conditional_edges("resolve", next_node)
-builder.add_edge("execute", END)
-builder.add_edge("result", END)
-builder.add_edge("control", END)
-builder.add_edge("chat", END)
+builder.add_edge("execute", "finalize_route")
+builder.add_edge("result", "finalize_route")
+builder.add_edge("control", "finalize_route")
+builder.add_edge("chat", "finalize_route")
+builder.add_edge("knowledge", "finalize_route")
+builder.add_edge("finalize_route", END)
 conversation_graph = builder.compile()

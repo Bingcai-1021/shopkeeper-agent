@@ -391,6 +391,7 @@ class ConversationRepository:
             "summary",
             "summarize",
             "analysis",
+            "export",
         ):
             position = await session.scalar(
                 select(ConversationTurn.position)

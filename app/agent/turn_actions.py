@@ -5,7 +5,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
 from app.agent.olist_catalog import METRICS
-from app.agent.query_context import PARTIAL_COVERAGE_NOTICE, DateRange, QueryContext
+from app.agent.query_context import (
+    PARTIAL_COVERAGE_NOTICE,
+    ChartType,
+    DateRange,
+    QueryContext,
+    measure_coverage,
+)
 
 METRIC_COLUMNS = {key: metric.column for key, metric in METRICS.items()}
 METRIC_LABELS = {metric.column: metric.label for metric in METRICS.values()}
@@ -13,7 +19,30 @@ PERCENT_PRECISION = Decimal("0.01")
 
 
 def percentage_suffix(context: QueryContext) -> str:
-    return "pop_pct" if context.comparison == "previous_period" else "yoy_pct"
+    return {
+        "previous_period": "pop_pct",
+        "custom": "custom_pct",
+    }.get(context.comparison, "yoy_pct")
+
+
+def comparison_label(context: QueryContext) -> str:
+    return {
+        "previous_period": "环比",
+        "custom": "指定时段对比",
+    }.get(context.comparison, "同比")
+
+
+def comparison_notice(context: QueryContext, baseline_period: DateRange | None) -> str:
+    if context.comparison != "custom" or not context.period or not baseline_period:
+        return ""
+    current_days = (context.period.end - context.period.start).days
+    baseline_days = (baseline_period.end - baseline_period.start).days
+    if current_days != baseline_days:
+        return (
+            f"本期有 {current_days} 天，对照期有 {baseline_days} 天。"
+            "两期时长不同，仅展示实际数值和绝对差额，增长率保留为空。"
+        )
+    return ""
 
 
 def rank_rows(context: QueryContext, rows: list[dict]) -> list[dict]:
@@ -55,6 +84,9 @@ def compare_rows(
         )
         day_offset = start - baseline_start
     suffix = percentage_suffix(context)
+    suppress_percentage = bool(
+        comparison_notice(context, baseline_period or context.custom_baseline)
+    )
 
     def key_for(row: dict, *, baseline: bool) -> tuple:
         values = []
@@ -112,7 +144,7 @@ def compare_rows(
                             ),
                             ".2f",
                         )
-                        if old and change is not None
+                        if old and change is not None and not suppress_percentage
                         else None
                     ),
                 }
@@ -125,12 +157,42 @@ def money(value: Decimal) -> str:
     return format(value, ".2f")
 
 
-def summarize_result(source: dict | None, statistic: str) -> dict:
-    message = "请先查出一份含单个指标的数据，我可以直接在结果上计算。"
-    if not source or len(source["context"]["metrics"]) != 1:
-        return {"status": "notice", "message": message}
+def metric_can_sum(context: QueryContext, metric: str) -> bool:
+    """Only aggregate groups that partition the selected metric without overlap."""
+    if not METRICS[metric].additive or context.exploration or context.dynamic_dimension:
+        return False
+    if metric in ("order_count", "payment_orders") and set(context.group_by) & {
+        "product_category",
+        "seller_state",
+        "payment_type",
+    }:
+        return False
+    return True
+
+
+def summarize_result(
+    source: dict | None,
+    statistic: str,
+    *,
+    metric: str | None = None,
+    share_value: str | None = None,
+) -> dict:
+    if not source or not source.get("context"):
+        return {"status": "notice", "message": "请先查出一份包含所需指标的数据。"}
     context = QueryContext.model_validate(source["context"])
-    definition = METRICS[context.metrics[0]]
+    if metric is None:
+        if len(context.metrics) != 1:
+            return {
+                "status": "notice",
+                "message": "这份结果含多个指标或未指定指标，请告诉我要计算哪个指标。",
+            }
+        metric = context.metrics[0]
+    if metric not in context.metrics:
+        return {
+            "status": "notice",
+            "message": "当前结果中没有指定指标，请选择已查询的指标。",
+        }
+    definition = METRICS[metric]
     values = [
         (Decimal(str(row[definition.column])), row)
         for row in source.get("data", [])
@@ -138,6 +200,23 @@ def summarize_result(source: dict | None, statistic: str) -> dict:
     ]
     if not values:
         return {"status": "notice", "message": "这份结果没有可计算的数值。"}
+    if statistic in ("sum", "share"):
+        if not metric_can_sum(context, metric):
+            return {
+                "status": "notice",
+                "message": "该指标在当前分组下不能直接求和，请查询可累加且互不重叠的结果。",
+            }
+        if context.limit is not None or source.get("truncated"):
+            return {
+                "status": "notice",
+                "message": "保存的结果存在限量或截取，请先查询完整数据再计算总量或占比。",
+            }
+        if len(values) != len(source.get("data", [])):
+            return {
+                "status": "notice",
+                "message": "该指标存在缺失值，请先取得完整结果。",
+            }
+    derived = {"statistic": statistic, "metric": metric}
     highest = max(values, key=lambda item: item[0])
     lowest = min(values, key=lambda item: item[0])
     if statistic in ("max", "min"):
@@ -150,21 +229,87 @@ def summarize_result(source: dict | None, statistic: str) -> dict:
     elif statistic == "range":
         value = highest[0] - lowest[0]
         message = f"原结果中最高与最低的{definition.label}相差 {money(value)}。"
-    else:
+    elif statistic == "mean":
         value = sum(item[0] for item in values) / len(values)
         message = (
             f"原结果中 {len(values)} 个分组的{definition.label}平均为 {money(value)}。"
         )
+    elif statistic == "sum":
+        value = sum(item[0] for item in values)
+        message = f"原结果中{definition.label}合计为 {money(value)}。"
+    elif statistic == "share":
+        coverage = source.get("time_coverage") or {}
+        if coverage.get("status", measure_coverage(context.period).status) != "full":
+            return {
+                "status": "notice",
+                "message": "占比需要完整时间范围和分组数据，请先取得完整结果。",
+            }
+        if len(context.group_by) != 1:
+            return {
+                "status": "notice",
+                "message": "占比需要一个明确的分组维度，请先按该维度查询。",
+            }
+        dimension = context.group_by[0]
+        if any(dimension not in row or row[dimension] is None for _, row in values):
+            return {"status": "notice", "message": "结果缺少用于计算占比的分组值。"}
+        if len({str(row[dimension]) for _, row in values}) != len(values):
+            return {"status": "notice", "message": "结果分组重复，不能直接计算占比。"}
+        denominator = sum(item[0] for item in values)
+        if denominator <= 0 or any(amount < 0 for amount, _ in values):
+            return {
+                "status": "notice",
+                "message": "指标总量必须大于零且各组非负，才能计算占比。",
+            }
+        shares = [
+            {
+                dimension: row[dimension],
+                "value": money(amount),
+                "share_pct": money(
+                    (100 * amount / denominator).quantize(
+                        PERCENT_PRECISION, rounding=ROUND_HALF_UP
+                    )
+                ),
+            }
+            for amount, row in values
+        ]
+        derived.update(denominator=money(denominator))
+        if share_value is not None:
+            selected = [
+                item
+                for item in shares
+                if str(item[dimension]).casefold() == share_value.casefold()
+            ]
+            if len(selected) != 1:
+                return {
+                    "status": "notice",
+                    "message": "当前结果中没有唯一匹配的分组值，请指定表格中的分组。",
+                }
+            value = Decimal(selected[0]["share_pct"])
+            derived["share_value"] = selected[0][dimension]
+            message = f"{selected[0][dimension]} 的{definition.label}占保存结果总量的 {money(value)}%。"
+        else:
+            lines = [f"{item[dimension]}：{item['share_pct']}%" for item in shares]
+            derived["shares"] = shares
+            return {
+                "status": "notice",
+                "action": "summarize",
+                "message": f"{definition.label}各组占比（合计 {money(denominator)}）："
+                + "；".join(lines),
+                "result_id": source["result_id"],
+                "derived": derived,
+            }
+    else:
+        return {"status": "notice", "message": "不支持该计算方式。"}
+    if context.limit is not None or source.get("truncated"):
+        message += " 本计算仅基于保存的限量结果。"
+    if (source.get("time_coverage") or {}).get("status") == "partial":
+        message += "\n" + PARTIAL_COVERAGE_NOTICE
     return {
         "status": "notice",
         "action": "summarize",
         "message": message,
         "result_id": source["result_id"],
-        "derived": {
-            "statistic": statistic,
-            "metric": context.metrics[0],
-            "value": money(value),
-        },
+        "derived": {**derived, "value": money(value)},
     }
 
 
@@ -174,8 +319,12 @@ def describe_comparison(result: dict) -> str:
         return "两期都没有匹配订单。可以放宽筛选条件后重新比较。"
 
     context = QueryContext.model_validate(result["context"])
-    label = "环比" if context.comparison == "previous_period" else "同比"
-    details = []
+    label = comparison_label(context)
+    raw_baseline = result.get("comparison_period")
+    notice = comparison_notice(
+        context, DateRange.model_validate(raw_baseline) if raw_baseline else None
+    )
+    details = [notice] if notice else []
     for metric in context.metrics:
         definition = METRICS[metric]
         column_name = definition.column
@@ -188,9 +337,9 @@ def describe_comparison(result: dict) -> str:
             money if not definition.integer else lambda value: str(int(value))
         )
         if not context.group_by or (
-            definition.additive
-            and "product_category" not in context.group_by
+            metric_can_sum(context, metric)
             and context.limit is None
+            and not result.get("truncated")
         ):
             change = sum(Decimal(str(row[change_key])) for row in comparable)
             details.append(f"{definition.label}{label}变化 {format_value(change)}。")
@@ -204,11 +353,16 @@ def describe_comparison(result: dict) -> str:
             )
     if not context.group_by:
         details.append("可以按月或买家州分组，进一步查看各组的变化。")
+    if context.limit is not None or result.get("truncated"):
+        details.append("本分析仅基于保存的限量结果。")
     return "".join(details)
 
 
 def replay_result(
-    intent: Literal["reference", "visualize", "analysis"], source: dict | None
+    intent: Literal["reference", "visualize", "analysis"],
+    source: dict | None,
+    *,
+    chart_type: ChartType | None = None,
 ) -> dict:
     if not source:
         return {
@@ -231,7 +385,7 @@ def replay_result(
         if not source.get("comparison_period"):
             return {
                 "status": "notice",
-                "message": "请先做同比或环比，我会基于两期结果拆解变化。",
+                "message": "请先进行两期对比，我会基于保存的两期结果拆解变化。",
             }
         return {
             "status": "notice",
@@ -241,10 +395,18 @@ def replay_result(
         }
 
     context = QueryContext.model_validate(source["context"])
-    if context.group_by != ("month",) or not context.metrics or not source.get("data"):
+    if len(context.group_by) != 1 or not context.metrics or not source.get("data"):
         return {
             "status": "notice",
-            "message": "折线图需要有数据的按月结果。请先说「按月统计」。",
+            "message": "图表需要包含单一分组维度和有效指标的结果，请先按时间或类别查询。",
+        }
+    dimension = context.group_by[0]
+    temporal = dimension in ("day", "week", "month", "quarter")
+    chart_type = chart_type or ("line" if temporal else "bar")
+    if chart_type == "line" and not temporal:
+        return {
+            "status": "notice",
+            "message": "折线图需要有时间顺序的分组，请选择柱状图或按时间查询。",
         }
     series = []
     for metric in context.metrics:
@@ -252,17 +414,20 @@ def replay_result(
         label = METRIC_LABELS[key]
         series.append({"key": key, "label": label})
         if source.get("comparison_period"):
-            baseline_label = (
-                "上期" if context.comparison == "previous_period" else "去年同期"
-            )
+            baseline_label = {
+                "previous_period": "上期",
+                "custom": "对照期",
+            }.get(context.comparison, "去年同期")
             series.append(
                 {"key": f"{key}_previous", "label": f"{baseline_label}{label}"}
             )
+    label = "折线图" if chart_type == "line" else "柱状图"
+    description = "按月" if dimension == "month" else "分组"
     return {
         **source,
         "status": "notice",
         "action": "visualize",
         "changed": [],
-        "message": "已用这次保存的按月结果绘制折线图。" + coverage_notice,
-        "chart": {"x": "month", "series": series},
+        "message": f"已用这次保存的{description}结果绘制{label}。" + coverage_notice,
+        "chart": {"type": chart_type, "x": dimension, "series": series},
     }

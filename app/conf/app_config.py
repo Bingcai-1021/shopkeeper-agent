@@ -113,6 +113,30 @@ class ContextConfig:
 
 
 @dataclass
+class RagConfig:
+    """Retrieval limits and evaluation modes. Cross-encoder service is optional."""
+
+    mode: str = "cases"
+    keyword_limit: int = 4
+    bm25_limit: int = 20
+    vector_limit: int = 20
+    fusion_limit: int = 15
+    rerank_limit: int = 15
+    column_limit: int = 15
+    metric_limit: int = 8
+    value_limit: int = 12
+    rrf_k: int = 60
+    timeout: float = 5.0
+    rerank_timeout: float = 2.0
+    vector_threshold: float = 0.6
+    enable_reranker: bool = False
+    reranker_url: str = ""
+    case_limit: int = 3
+    case_token_budget: int = 1500
+    case_timeout: float = 3.0
+
+
+@dataclass
 class AppConfig:
     """项目级总配置入口"""
 
@@ -124,6 +148,7 @@ class AppConfig:
     es: ESConfig
     llm: LLMConfig
     context: ContextConfig = field(default_factory=ContextConfig)
+    rag: RagConfig = field(default_factory=RagConfig)
 
 
 # 从当前文件位置回到项目根目录，再定位到 conf/app_config.yaml

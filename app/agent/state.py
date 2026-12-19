@@ -69,6 +69,11 @@ class DataAgentState(TypedDict):
     query_plan: NotRequired[dict]
     as_of: NotRequired[str]
     keywords: list[str]  # 抽取的关键词
+    rag_mode: NotRequired[str]
+    retrieval_trace: NotRequired[dict]
+    retrieval_embedding: NotRequired[list[float] | None]
+    sql_cases: NotRequired[list[dict]]
+    case_trace: NotRequired[dict]
     retrieved_column_infos: list[ColumnInfo]  # 检索到的字段信息
     retrieved_metric_infos: list[MetricInfo]  # 检索到的指标信息
     retrieved_value_infos: list[ValueInfo]  # 检索到的取值信息

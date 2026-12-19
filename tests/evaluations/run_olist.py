@@ -225,6 +225,14 @@ class Evaluation:
                     f"{field}={outcome.get(field)}",
                 )
         route_checks = [checks[key] for key in ("engine", "action") if key in checks]
+        if "route_target" in expected:
+            actual_target = (outcome.get("route") or {}).get("target")
+            check(
+                "route_target",
+                matches(actual_target, expected["route_target"]),
+                f"route_target={actual_target}",
+            )
+            route_checks.append(checks["route_target"])
         if route_checks:
             checks["route"] = all(route_checks)
         if "context" in expected:
@@ -266,6 +274,22 @@ class Evaluation:
                 bool(trace["sql_count"]) == expected["sql"],
                 f"warehouse queries={trace['sql_count']}",
             )
+        if "tools" in expected:
+            actual_tools = [
+                item["tool"]
+                for item in outcome.get("tool_trace", [])
+                if item["status"] == "ok"
+            ]
+            check("tools", actual_tools == expected["tools"], f"tools={actual_tools}")
+        if "export_format" in expected:
+            exported = outcome.get("export") or {}
+            check(
+                "export",
+                exported.get("format") == expected["export_format"]
+                and exported.get("result_id") == outcome.get("result_id")
+                and bool(exported.get("url")),
+                "export metadata mismatch",
+            )
         if trace["safety"]:
             check(
                 "safety",
@@ -306,6 +330,11 @@ class Evaluation:
                     "metrics": ["gmv"],
                     "group_by": ["seller_id"],
                 }
+            elif reference_kind == "dynamic_ranking":
+                oracle_context = {
+                    **oracle_context,
+                    **expected["reference_context"],
+                }
             async with self.sessions() as session:
                 reference = await reference_rows(session, oracle_context, outcome)
             if reference is None:
@@ -323,6 +352,21 @@ class Evaluation:
                     aligned,
                     "seller ranking differs from independent MySQL",
                 )
+            elif reference_kind == "dynamic_ranking":
+                actual = outcome.get("data", [])
+                dimension = expected["reference_context"]["group_by"][0]
+                def matches_row(got, want):
+                    if len(got) != 2 or want[dimension] not in got.values():
+                        return False
+                    numerical = [value for value in got.values() if value != want[dimension]]
+                    target = next(value for key, value in want.items() if key != dimension)
+                    try:
+                        return len(numerical) == 1 and abs(Decimal(str(numerical[0])) - Decimal(str(target))) <= Decimal("0.005001")
+                    except ArithmeticError:
+                        return False
+                check("reference", len(actual) == len(reference) and all(
+                    matches_row(got, want) for got, want in zip(actual, reference)
+                ), "dynamic ranking differs from independent MySQL")
             else:
                 differences = compare_reference_rows(outcome.get("data", []), reference)
                 differences.extend(compare_reference_periods(oracle_context, outcome))
@@ -350,6 +394,7 @@ class Evaluation:
                     "max": max(values),
                     "range": max(values) - min(values),
                     "mean": sum(values) / len(values),
+                    "sum": sum(values),
                 }
                 if values
                 else {}
@@ -534,7 +579,15 @@ class Evaluation:
             if row["metrics"].get("usage_calls")
         ]
         accuracy = {}
-        for key in ("intent", "route", "context", "reference", "engine", "action"):
+        for key in (
+            "intent",
+            "route",
+            "route_target",
+            "context",
+            "reference",
+            "engine",
+            "action",
+        ):
             scores = [row["checks"][key] for row in executed if key in row["checks"]]
             accuracy[key] = {"passed": sum(scores), "tested": len(scores)}
         conversations = {}
@@ -580,7 +633,11 @@ async def run(args):
     from app.api.dependencies import get_dw_session
     from app.api.routers.conversation_router import get_turn_resolver
     from app.clients.mysql_client_manager import dw_mysql_client_manager
+    from app.conf.app_config import app_config
     from main import app
+
+    if args.rag_mode:
+        app_config.rag.mode = args.rag_mode
 
     async def traced_resolver(*parameters):
         trace = TRACE.get()
@@ -695,6 +752,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--groups", help="Comma-separated group IDs")
+    parser.add_argument("--rag-mode", choices=["legacy", "hybrid", "reranked", "cases"])
     parser.add_argument(
         "--once",
         action="store_true",

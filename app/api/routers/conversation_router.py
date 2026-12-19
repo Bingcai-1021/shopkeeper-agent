@@ -130,6 +130,7 @@ async def submit_turn(
         outcome, revision = claimed.outcome, claimed.revision
         delta = None
         memory_change = None
+        route_decision = None
         if outcome is None:
             try:
                 # Leave time for one RAG repair within the repository's two-minute lease.
@@ -146,6 +147,9 @@ async def submit_turn(
                             "resolver": resolver,
                             "load_result": load_result,
                             "explore": query_service.explore,
+                            "lookup_knowledge": getattr(
+                                query_service, "lookup_knowledge", None
+                            ),
                             "context_manager": context_manager,
                             "turn": claimed,
                         },
@@ -159,6 +163,8 @@ async def submit_turn(
                                 delta = data["delta"]
                             if data.get("preference_change") is not None:
                                 memory_change = data["preference_change"]
+                            if data.get("route") is not None:
+                                route_decision = data["route"]
             except asyncio.CancelledError:
                 # A disconnect can cancel the stream. The lease also allows retry after process loss.
                 await asyncio.shield(
@@ -180,7 +186,12 @@ async def submit_turn(
                 outcome = {
                     "status": "error",
                     "message": "本轮查询失败，可保留原条件重试。",
+                    "error_code": "turn_timeout"
+                    if isinstance(error, TimeoutError)
+                    else "turn_execution_failed",
                 }
+                if route_decision is not None:
+                    outcome["route"] = route_decision.model_dump(mode="json")
 
             outcome = outcome or {"status": "error", "message": "本轮没有返回结果。"}
             topic_id = claimed.topic_id

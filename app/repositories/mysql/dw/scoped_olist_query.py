@@ -197,6 +197,8 @@ def _group_matches(value, dimension: str, aliases: dict[str, str]) -> bool:
         return _is_table_column(value, aliases, "customers", "customer_state")
     if dimension == "product_category":
         return _is_table_column(value, aliases, "products", "category_en")
+    if dimension == "payment_type":
+        return _is_table_column(value, aliases, "order_payments", "payment_type")
     if isinstance(value, exp.Extract):
         function, field = value.this.name.lower(), value.expression
     elif isinstance(value, (exp.Year, exp.Month, exp.Quarter)):

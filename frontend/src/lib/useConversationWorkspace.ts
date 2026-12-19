@@ -49,6 +49,7 @@ function showOutcome(message: ChatMessage, outcome: TurnOutcome): ChatMessage {
     timeCoverage: showExecutedRanges ? outcome.time_coverage : undefined,
     comparisonCoverage: showExecutedRanges ? outcome.comparison_coverage : undefined,
     chart: outcome.chart,
+    export: outcome.export,
   };
 }
 

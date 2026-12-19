@@ -13,6 +13,7 @@ from langgraph.runtime import Runtime
 from app.agent.context import DataAgentContext
 from app.agent.context_budget import invoke_model, sql_prompt_context
 from app.agent.llm import llm
+from app.agent.nodes.hybrid_recall import make_retriever, retrieval_mode
 from app.agent.nodes.merge_retrieved_info import merge_retrieved_info
 from app.agent.state import DataAgentState
 from app.core.log import logger
@@ -31,13 +32,19 @@ async def refresh_sql_context(
     logger.info("RAG 校正检索问题：{}", search_query)
     try:
         async with asyncio.timeout(12):
-            embedding = await runtime.context["embedding_client"].aembed_query(
-                search_query
-            )
-            columns, metrics = await asyncio.gather(
-                runtime.context["column_qdrant_repository"].search(embedding, limit=8),
-                runtime.context["metric_qdrant_repository"].search(embedding, limit=5),
-            )
+            trace = None
+            if retrieval_mode(state) != "legacy" and runtime.context.get("metadata_es_repository") is not None:
+                retrieved = await make_retriever(runtime.context, retrieval_mode(state)).retrieve(
+                    search_query, plan=state.get("query_plan")
+                )
+                columns, metrics = retrieved.columns, retrieved.metrics
+                trace = retrieved.trace
+            else:
+                embedding = await runtime.context["embedding_client"].aembed_query(search_query)
+                columns, metrics = await asyncio.gather(
+                    runtime.context["column_qdrant_repository"].search(embedding, limit=8),
+                    runtime.context["metric_qdrant_repository"].search(embedding, limit=5),
+                )
             logger.info(
                 "RAG 校正检索候选字段：{}；指标：{}",
                 [column.id for column in columns],
@@ -45,7 +52,7 @@ async def refresh_sql_context(
             )
             if not columns and not metrics:
                 writer({"type": "progress", "step": step, "status": "success"})
-                return {}
+                return {"retrieval_trace": {**state.get("retrieval_trace", {}), "repair": trace}} if trace else {}
 
             refreshed = await merge_retrieved_info(
                 {
@@ -84,6 +91,7 @@ async def refresh_sql_context(
         return {
             "table_infos": list(tables.values()),
             "metric_infos": list(definitions.values()),
+            **({"retrieval_trace": {**state.get("retrieval_trace", {}), "repair": trace}} if trace else {}),
         }
     except Exception as error:
         logger.warning(

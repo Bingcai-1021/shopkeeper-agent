@@ -52,6 +52,27 @@ context:
     generate_sql: {target: 8000, hard_limit: 12000, output_reserve: 1024}
     correct_sql: {target: 10000, hard_limit: 16000, output_reserve: 1536}
 
+rag:
+  # legacy / hybrid / reranked / cases are comparable retrieval modes.
+  mode: cases
+  keyword_limit: 4
+  bm25_limit: 20
+  vector_limit: 20
+  vector_threshold: 0.6
+  fusion_limit: 15
+  rerank_limit: 15
+  column_limit: 15
+  metric_limit: 8
+  value_limit: 12
+  rrf_k: 60
+  timeout: 5.0
+  enable_reranker: false
+  reranker_url: ""
+  rerank_timeout: 2.0
+  case_limit: 3
+  case_token_budget: 1500
+  case_timeout: 3.0
+
 llm:
   model_name: deepseek-flash
   api_key: ${oc.env:LLM_API_KEY}

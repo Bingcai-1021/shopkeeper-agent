@@ -86,8 +86,12 @@ class MetricQdrantRepository:
         result = await self.client.query_points(
             collection_name=self.collection_name,
             query=embedding,
-            limit=limit,
+            limit=min(limit * 4, 400),
             score_threshold=score_threshold,
         )
         # Qdrant point 的 payload 中保存的是指标元数据，业务层继续使用 MetricInfo
-        return [MetricInfo(**point.payload) for point in result.points]
+        entities = {}
+        for point in result.points:
+            entity = MetricInfo(**point.payload)
+            entities.setdefault(entity.id, entity)
+        return list(entities.values())[:limit]
