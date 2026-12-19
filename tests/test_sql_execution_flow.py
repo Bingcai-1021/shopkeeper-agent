@@ -18,7 +18,10 @@ with (
     ),
 ):
     from app.agent.graph import graph_builder
-    from app.repositories.mysql.dw.scoped_olist_query import ExplorationPlanMismatch
+    from app.repositories.mysql.dw.scoped_olist_query import (
+        ExplorationPlanMismatch,
+        InvalidExploration,
+    )
 
 
 class RecordingWarehouse:
@@ -33,6 +36,18 @@ class RecordingWarehouse:
 
     async def run(self, sql):
         self.calls.append(("execute", sql))
+        return [{"value": 1}]
+
+
+class ExecutionFailingWarehouse(RecordingWarehouse):
+    def __init__(self, failing_sql):
+        super().__init__({})
+        self.failing_sql = failing_sql
+
+    async def run(self, sql):
+        self.calls.append(("execute", sql))
+        if sql == self.failing_sql:
+            raise ProgrammingError(None, None, Exception(1054, "Unknown column"))
         return [{"value": 1}]
 
 
@@ -147,6 +162,34 @@ class SqlExecutionFlowTests(IsolatedAsyncioTestCase):
             warehouse.calls,
             [
                 ("validate", self.original_sql),
+                ("validate", self.repaired_sql),
+                ("execute", self.repaired_sql),
+            ],
+        )
+
+    async def test_security_failure_is_not_repaired(self):
+        warehouse = RecordingWarehouse(
+            {
+                self.original_sql: InvalidExploration(
+                    "查询包含不在 Olist 数仓范围内的表",
+                    category="security",
+                    code="table_not_allowed",
+                )
+            }
+        )
+        with self.assertRaises(InvalidExploration):
+            await self.run_from_generated_sql(warehouse, self.original_sql)
+        self.assertEqual(warehouse.calls, [("validate", self.original_sql)])
+
+    async def test_execution_failure_is_classified_and_repaired(self):
+        sql = "SELECT order_id FROM orders"
+        warehouse = ExecutionFailingWarehouse(sql)
+        await self.run_from_generated_sql(warehouse, sql)
+        self.assertEqual(
+            warehouse.calls,
+            [
+                ("validate", sql),
+                ("execute", sql),
                 ("validate", self.repaired_sql),
                 ("execute", self.repaired_sql),
             ],

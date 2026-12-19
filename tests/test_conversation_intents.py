@@ -335,6 +335,43 @@ class ConversationResultTests(IsolatedAsyncioTestCase):
         self.assertFalse(claimed.is_pending)
         self.assertEqual(claimed.context, QueryContext())
 
+    async def test_failed_query_keeps_last_success_and_history(self):
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                Base.metadata.create_all, tables=CONVERSATION_TABLES
+            )
+        repository = ConversationRepository(
+            async_sessionmaker(engine, expire_on_commit=False)
+        )
+        conversation = await repository.create("owner")
+        success = {
+            "status": "ok",
+            "result_id": "saved-result",
+            "context": QueryContext(metrics=("gmv",)).model_dump(mode="json"),
+        }
+        for revision, label, outcome in (
+            (0, "query", success),
+            (1, "failed", {"status": "error", "error_code": "sql_metric_error"}),
+        ):
+            claimed = await repository.claim(
+                conversation, "owner", label, revision, label
+            )
+            await repository.finish(
+                conversation, "owner", claimed.turn_id, outcome
+            )
+
+        self.assertEqual(
+            await repository.query_result(conversation, "owner", "latest"),
+            success,
+        )
+        next_turn = await repository.claim(
+            conversation, "owner", "next", 2, "只看圣保罗州"
+        )
+        self.assertEqual(next_turn.context.metrics, ("gmv",))
+        self.assertFalse(next_turn.is_pending)
+
     async def test_numbered_query_excludes_replays_and_lookup_stays_in_conversation(
         self,
     ):

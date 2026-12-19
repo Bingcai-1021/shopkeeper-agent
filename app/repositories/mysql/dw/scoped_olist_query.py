@@ -56,12 +56,28 @@ FUNCTIONS = {
 
 
 class InvalidExploration(ValueError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "security",
+        code: str = "invalid_sql",
+    ):
+        super().__init__(message)
+        self.category = category
+        self.code = code
 
 
 class ExplorationPlanMismatch(InvalidExploration):
-    def __init__(self, message: str, missing_outputs: tuple[str, ...] = ()):
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        missing_outputs: tuple[str, ...] = (),
+        *,
+        category: str = "plan",
+        code: str = "plan_mismatch",
+    ):
+        super().__init__(message, category=category, code=code)
         self.missing_outputs = missing_outputs
 
 
@@ -71,10 +87,18 @@ def _aliases_and_grain(
     aliases = {source.name.lower(): source.alias_or_name.lower()}
     for join in statement.args.get("joins", []):
         if not isinstance(join.this, exp.Table):
-            raise InvalidExploration("只允许直接连接已知 Olist 数据表")
+            raise InvalidExploration(
+                "只允许直接连接已知 Olist 数据表",
+                category="join",
+                code="join_table_unsupported",
+            )
         table, alias = join.this.name.lower(), join.this.alias_or_name.lower()
         if table not in JOIN_KEYS or table in aliases or alias in aliases.values():
-            raise ExplorationPlanMismatch("查询包含重复或不支持的关联表")
+            raise ExplorationPlanMismatch(
+                "查询包含重复或不支持的关联表",
+                category="join",
+                code="join_not_allowed",
+            )
         key, parent, parent_key = JOIN_KEYS[table]
         on = join.args.get("on")
         expected = {(alias, key), (aliases.get(parent), parent_key)}
@@ -93,18 +117,28 @@ def _aliases_and_grain(
                 for condition in _conjuncts(on)
             )
         ):
-            raise ExplorationPlanMismatch("查询须按 Olist 的订单及维表主外键关联")
+            raise ExplorationPlanMismatch(
+                "查询须按 Olist 的订单及维表主外键关联",
+                category="join",
+                code="join_invalid",
+            )
         if any(
             column.name.lower() in scoped_fields for column in on.find_all(exp.Column)
         ):
             raise ExplorationPlanMismatch(
-                "请由系统统一添加下单时间、买家州及结构化订单状态过滤条件"
+                "请由系统统一添加下单时间、买家州及结构化订单状态过滤条件",
+                category="plan",
+                code="scope_filter_missing",
             )
         aliases[table] = alias
 
     details = DETAIL_TABLES.intersection(aliases)
     if len(details) > 1:
-        raise ExplorationPlanMismatch("请勿同时直接连接商品明细和支付明细")
+        raise ExplorationPlanMismatch(
+            "请勿同时直接连接商品明细和支付明细",
+            category="grain",
+            code="grain_mixed_details",
+        )
     if details:
         order_level_aliases = {
             aliases.get(table)
@@ -131,7 +165,9 @@ def _aliases_and_grain(
                 for column in aggregate.find_all(exp.Column)
             ):
                 raise ExplorationPlanMismatch(
-                    "请先按订单去重，再汇总订单金额、物流或评分"
+                    "请先按订单去重，再汇总订单金额、物流或评分",
+                    category="grain",
+                    code="grain_fanout",
                 )
     return aliases
 
@@ -169,6 +205,8 @@ def _check_projections(statement: exp.Select, required_outputs: tuple[str, ...])
                     required_outputs + tuple(name for name in placeholders if name)
                 )
             ),
+            category="metric",
+            code="metric_missing",
         )
 
 
@@ -243,7 +281,11 @@ def _check_grouping(
             any(_group_matches(value, dimension, aliases) for value in values)
             for values in (statement.expressions, groups)
         ):
-            raise ExplorationPlanMismatch("查询未按计划中的维度分组并返回分组列")
+            raise ExplorationPlanMismatch(
+                "查询未按计划中的维度分组并返回分组列",
+                category="plan",
+                code="grouping_mismatch",
+            )
 
 
 def _is_sort_metric(
@@ -301,7 +343,9 @@ def _apply_ranking(
         ]
         if sort.by != "value" or len(matches) != 1:
             raise ExplorationPlanMismatch(
-                "查询缺少能与计划中的排序指标对应的唯一输出列"
+                "查询缺少能与计划中的排序指标对应的唯一输出列",
+                category="plan",
+                code="sort_metric_missing",
             )
         projection = matches[0]
         target = (
@@ -348,7 +392,11 @@ def scope_query(
     try:
         statements = parse(candidate, read="mysql")
     except ParseError as error:
-        raise ExplorationPlanMismatch("无法解析生成的查询") from error
+        raise ExplorationPlanMismatch(
+            "无法解析生成的查询",
+            category="syntax",
+            code="syntax_error",
+        ) from error
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         raise InvalidExploration("仅支持单条分析查询")
     statement = statements[0]
@@ -394,7 +442,11 @@ def scope_query(
         ):
             raise InvalidExploration("查询包含未支持的计算函数")
     if context.period is None:
-        raise InvalidExploration("查询缺少下单时间范围")
+        raise InvalidExploration(
+            "查询缺少下单时间范围",
+            category="plan",
+            code="missing_period",
+        )
     scoped_fields = (
         SCOPED_FIELDS | {"order_status"} if context.order_statuses else SCOPED_FIELDS
     )
@@ -410,7 +462,11 @@ def scope_query(
             if not columns & scoped_fields:
                 business_filters.append(predicate)
             elif columns - scoped_fields:
-                raise ExplorationPlanMismatch("结构化过滤必须与其他业务过滤条件分开")
+                raise ExplorationPlanMismatch(
+                    "结构化过滤必须与其他业务过滤条件分开",
+                    category="plan",
+                    code="scope_filter_missing",
+                )
         statement.set("where", None)
         statement.where(*business_filters, copy=False)
 
@@ -471,6 +527,10 @@ class ScopedOlistRepository(DWMySQLRepository):
         self._validated_sql: str | None = None
         self._required_outputs: tuple[str, ...] = ()
 
+    @property
+    def validated_sql(self) -> str | None:
+        return self._validated_sql
+
     async def validate(self, sql: str):
         self._validated_candidate = self._validated_sql = None
         try:
@@ -481,13 +541,19 @@ class ScopedOlistRepository(DWMySQLRepository):
             self._required_outputs = error.missing_outputs or self._required_outputs
             raise
         logger.info("RAG 校验 SQL：{}", guarded)
-        await super().validate(guarded)
+        estimate = await super().validate(guarded)
         self._validated_candidate = sql
         self._validated_sql = guarded
+        return estimate
 
     async def run(self, sql: str) -> list[dict]:
         if self._validated_candidate != sql or self._validated_sql is None:
             await self.validate(sql)
         self.executed_sql = self._validated_sql
-        result = await self.session.execute(text(self.executed_sql))
+        from app.services.sql_execution_service import SqlExecutionService
+
+        result = await SqlExecutionService().execute_read_only(
+            self.session,
+            lambda: self.session.execute(text(self.executed_sql)),
+        )
         return [dict(row) for row in result.mappings()]

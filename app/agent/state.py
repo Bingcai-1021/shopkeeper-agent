@@ -90,3 +90,6 @@ class DataAgentState(TypedDict):
     sql_repair_attempted: NotRequired[bool]
     refresh_on_schema_error: NotRequired[bool]
     sql_refresh_needed: NotRequired[bool]
+    sql_failure: NotRequired[dict | None]
+    sql_validation: NotRequired[dict | None]
+    sql_repair_state: NotRequired[dict | None]

@@ -1,63 +1,87 @@
-"""
-SQL 校验节点
+"""SQL validation node for the RAG workflow.
 
-执行前通过 MySQL EXPLAIN 校验候选 SQL。已知可修复错误最多触发一次校正。
+All failures are classified before deciding whether a targeted repair is
+allowed. Security and infrastructure failures never enter the repair loop.
 """
 
 from langgraph.runtime import Runtime
-from sqlalchemy.exc import DBAPIError
 
 from app.agent.context import DataAgentContext
+from app.agent.query_context import QueryContext
+from app.agent.sql_governance import (
+    SqlFailure,
+    SqlRepairState,
+    SqlStage,
+    SqlValidationResult,
+    classify_exception,
+    repair_guidance,
+    sql_hash,
+)
 from app.agent.state import DataAgentState
 from app.core.log import logger
-from app.repositories.mysql.dw.dw_mysql_repository import DWMySQLRepository
-from app.repositories.mysql.dw.scoped_olist_query import ExplorationPlanMismatch
+from app.services.sql_execution_service import SqlExecutionService
 
-REPAIRABLE_MYSQL_ERROR_CODES = {
-    1052,  # 列引用不明确
-    1054,  # 列不存在
-    1055,  # 列不符合 GROUP BY 要求
-    1064,  # SQL 语法错误
-    1066,  # 表名或别名重复
-    1140,  # 聚合列与非聚合列混用
-    1146,  # 表不存在
-}
-SCHEMA_ERROR_CODES = {1052, 1054, 1146}
+
+def _validation_payload(result: SqlValidationResult | None, failure: SqlFailure | None):
+    return {
+        "sql_validation": result.model_dump(mode="json") if result else None,
+        "sql_failure": failure.model_dump(mode="json") if failure else None,
+    }
 
 
 async def validate_sql(state: DataAgentState, runtime: Runtime[DataAgentContext]):
-    """校验 SQL，并返回 error 字段控制后续条件分支"""
-
+    """Validate SQL, classify the failure, and route only safe repairs."""
     writer = runtime.stream_writer
     step = "校验SQL"
     writer({"type": "progress", "step": step, "status": "running"})
+    service = SqlExecutionService()
+    plan = QueryContext.model_validate(state.get("query_plan") or {})
 
     try:
-        dw_mysql_repository: DWMySQLRepository = runtime.context["dw_mysql_repository"]
-        await dw_mysql_repository.validate(state["sql"])
+        result = await service.validate_rag_explain(
+            runtime.context["dw_mysql_repository"],
+            state["sql"],
+            plan,
+        )
     except Exception as error:
         writer({"type": "progress", "step": step, "status": "error"})
-        db_error = error.orig if isinstance(error, DBAPIError) else None
-        code = db_error.args[0] if db_error is not None and db_error.args else None
-        detail = str(db_error if db_error is not None else error)
-        logger.warning("SQL 校验失败，候选 SQL：{}\n错误：{}", state["sql"], detail)
-        if not state.get("sql_repair_attempted", False) and (
-            isinstance(error, ExplorationPlanMismatch)
-            or isinstance(code, int)
-            and code in REPAIRABLE_MYSQL_ERROR_CODES
-        ):
+        failure = classify_exception(error, stage=SqlStage.VALIDATE)
+        repair = SqlRepairState.from_state(state.get("sql_repair_state"))
+        refresh = repair.begin(
+            failure,
+            sql_hash(state["sql"]),
+            allow_refresh=bool(state.get("refresh_on_schema_error", False)),
+        )
+        logger.warning(
+            "SQL 校验失败 category={} code={} SQL={}\n错误：{}",
+            failure.category,
+            failure.code,
+            state["sql"],
+            failure.message,
+        )
+        if refresh is not None:
+            writer({"type": "progress", "step": "定向修复SQL", "status": "running"})
             return {
-                "error": detail,
+                "error": f"{failure.message}\n修复要求：{repair_guidance(failure)}",
                 "sql_repair_attempted": True,
-                "sql_refresh_needed": state.get("refresh_on_schema_error", False)
-                and (
-                    isinstance(error, ExplorationPlanMismatch)
-                    or isinstance(code, int)
-                    and code in SCHEMA_ERROR_CODES
+                "sql_refresh_needed": (
+                    refresh["refresh_schema"] or refresh["refresh_metric"]
                 ),
+                "sql_repair_state": repair.model_dump(mode="json"),
+                "sql_validation": None,
+                "sql_failure": failure.model_dump(mode="json"),
             }
         raise
 
     writer({"type": "progress", "step": step, "status": "success"})
     logger.info("SQL 校验通过")
-    return {"error": None}
+    repair = SqlRepairState.from_state(state.get("sql_repair_state"))
+    if repair.attempts:
+        repair.status = "repaired"
+    return {
+        "error": None,
+        "sql_repair_attempted": bool(state.get("sql_repair_attempted")),
+        "sql_refresh_needed": False,
+        "sql_repair_state": repair.model_dump(mode="json"),
+        **_validation_payload(result, None),
+    }

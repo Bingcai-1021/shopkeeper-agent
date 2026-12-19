@@ -150,7 +150,11 @@ class QueryService:
                     "sql": warehouse.executed_sql,
                     "engine": "rag",
                     "truncated": len(rows) > ROW_LIMIT,
-                    **{key: event[key] for key in ("retrieval_trace", "case_trace") if key in event},
+                    **{
+                        key: event[key]
+                        for key in ("retrieval_trace", "case_trace", "sql_trace")
+                        if key in event
+                    },
                 }
             emit(event)
         raise RuntimeError("复杂查询未返回结果")

@@ -337,6 +337,12 @@ async def sql_prompt_context(
         required["sql_instructions"] = state["sql_instructions"]
     if stage == "correct_sql":
         required.update(sql=state["sql"], error=state["error"])
+        if state.get("sql_failure"):
+            from app.agent.sql_governance import SqlFailure, repair_guidance
+
+            failure = SqlFailure.model_validate(state["sql_failure"])
+            required["repair_guidance"] = repair_guidance(failure)
+            required["sql_failure"] = state["sql_failure"]
     optional = {}
     cases = []
     for case in state.get("sql_cases", []):

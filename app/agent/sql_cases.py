@@ -28,6 +28,7 @@ from yaml import safe_load
 
 from app.agent.olist_catalog import CONFIG_DIR
 from app.agent.query_context import OLIST_END, OLIST_START, DateRange, QueryContext
+from app.agent.sql_governance import validate_sql_static
 from app.core.log import logger
 from app.datasets.olist import ORDER_FINANCIALS, metadata
 
@@ -222,6 +223,12 @@ def schema_metric_fingerprint() -> str:
         "compiler": (
             CONFIG_DIR.parent / "app/repositories/mysql/dw/olist_query.py"
         ).read_text(encoding="utf-8"),
+        "governance": (
+            CONFIG_DIR.parent / "app/agent/sql_governance.py"
+        ).read_text(encoding="utf-8"),
+        "execution": (
+            CONFIG_DIR.parent / "app/services/sql_execution_service.py"
+        ).read_text(encoding="utf-8"),
     }
     return hashlib.sha256(
         json.dumps(inputs, sort_keys=True, ensure_ascii=False, default=str).encode(
@@ -262,6 +269,7 @@ def validate_case_sql(sql: str, context: QueryContext | None = None) -> None:
                 update={"period": DateRange(start=OLIST_START, end=OLIST_END)}
             )
         scope_query(canonical, plan)
+        validate_sql_static(canonical, engine="rag", context=plan)
         qualify(
             parse(canonical, read="mysql")[0],
             dialect="mysql",

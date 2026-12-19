@@ -52,6 +52,20 @@ context:
     generate_sql: {target: 8000, hard_limit: 12000, output_reserve: 1024}
     correct_sql: {target: 10000, hard_limit: 16000, output_reserve: 1536}
 
+sql:
+  # Shared by the structured compiler and the RAG SQL pipeline.
+  enabled: true
+  max_repair_attempts: 1
+  max_schema_refreshes: 1
+  max_metric_refreshes: 1
+  max_sql_seconds: 30.0
+  max_execution_seconds: 12.0
+  max_sql_chars: 20000
+  max_join_tables: 7
+  max_estimated_rows: 5000000
+  max_result_rows: 200
+  explain_timeout: 5.0
+
 rag:
   # legacy / hybrid / reranked / cases are comparable retrieval modes.
   mode: cases

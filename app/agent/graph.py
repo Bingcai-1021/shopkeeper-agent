@@ -102,7 +102,27 @@ graph_builder.add_conditional_edges(
 )
 graph_builder.add_edge("refresh_sql_context", "correct_sql")
 graph_builder.add_edge("correct_sql", "validate_sql")
-graph_builder.add_edge("run_sql", END)
+
+
+def next_after_run(state: DataAgentState) -> str:
+    if state.get("error") is None:
+        return END
+    return (
+        "refresh_sql_context"
+        if state.get("sql_refresh_needed")
+        else "correct_sql"
+    )
+
+
+graph_builder.add_conditional_edges(
+    "run_sql",
+    next_after_run,
+    {
+        "refresh_sql_context": "refresh_sql_context",
+        "correct_sql": "correct_sql",
+        END: END,
+    },
+)
 
 # 编译后的 graph 是对外使用的 Agent 执行入口
 graph = graph_builder.compile()

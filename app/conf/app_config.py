@@ -113,6 +113,23 @@ class ContextConfig:
 
 
 @dataclass
+class SqlGovernanceConfig:
+    """Shared SQL validation, repair, and execution limits."""
+
+    enabled: bool = True
+    max_repair_attempts: int = 1
+    max_schema_refreshes: int = 1
+    max_metric_refreshes: int = 1
+    max_sql_seconds: float = 30.0
+    max_execution_seconds: float = 12.0
+    max_sql_chars: int = 20000
+    max_join_tables: int = 7
+    max_estimated_rows: int = 5_000_000
+    max_result_rows: int = 200
+    explain_timeout: float = 5.0
+
+
+@dataclass
 class RagConfig:
     """Retrieval limits and evaluation modes. Cross-encoder service is optional."""
 
@@ -149,6 +166,7 @@ class AppConfig:
     llm: LLMConfig
     context: ContextConfig = field(default_factory=ContextConfig)
     rag: RagConfig = field(default_factory=RagConfig)
+    sql: SqlGovernanceConfig = field(default_factory=SqlGovernanceConfig)
 
 
 # 从当前文件位置回到项目根目录，再定位到 conf/app_config.yaml

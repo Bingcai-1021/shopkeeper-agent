@@ -1,5 +1,6 @@
 """Route each conversation turn to query execution, result reuse, or session control."""
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
@@ -33,6 +34,7 @@ from app.agent.query_context import (
     resolve_query,
 )
 from app.agent.query_router import QueryRouter, RouteDecision
+from app.agent.sql_governance import SqlCategory, SqlStage, classify_exception
 from app.agent.turn_actions import (
     comparison_label,
     comparison_notice,
@@ -44,6 +46,7 @@ from app.core.log import logger
 from app.prompt.prompt_loader import load_prompt
 from app.repositories.mysql.dw.olist_query import compile_query
 from app.repositories.mysql.dw.scoped_olist_query import InvalidExploration
+from app.services.sql_execution_service import SqlExecutionService
 from app.tools.business_tools import build_registry, metric_records
 from app.tools.executor import ToolExecutionError, ToolExecutor
 from app.tools.schemas import ToolContext, ToolPlan, ToolStep
@@ -370,9 +373,16 @@ async def run_plan(
     warehouse: AsyncSession, context: QueryContext
 ) -> tuple[list[dict], dict]:
     statement = compile_query(context)
+    dialect = warehouse.get_bind().dialect
     compiled = statement.compile(
-        dialect=warehouse.get_bind().dialect,
+        dialect=dialect,
         compile_kwargs={"render_postcompile": True},
+    )
+    literal_sql = str(
+        statement.compile(
+            dialect=dialect,
+            compile_kwargs={"literal_binds": True, "render_postcompile": True},
+        )
     )
     proof = {
         "sql": str(compiled),
@@ -381,7 +391,31 @@ async def run_plan(
         "engine": "structured",
     }
     logger.info("结构化执行 SQL={}，参数={}", proof["sql"], proof["parameters"])
-    result = await warehouse.execute(statement)
+
+    governance = await SqlExecutionService().validate_structured(
+        warehouse, literal_sql, context
+    )
+    proof["governance"] = {
+        "engine": governance.engine,
+        "sql_hash": governance.sql_hash,
+        "plan_hash": governance.plan_hash,
+        "checks": governance.checks,
+        "cost": (
+            {
+                "estimated_rows": governance.cost.get("estimated_rows"),
+                "full_scans": governance.cost.get("full_scans", []),
+            }
+            if governance.cost
+            else None
+        ),
+    }
+    # One read-only connection retry; SQL errors still follow the normal error
+    # classification and are never retried blindly.
+    async with asyncio.timeout(app_config.sql.max_execution_seconds + 1):
+        result = await SqlExecutionService().execute_read_only(
+            warehouse,
+            lambda: warehouse.execute(statement),
+        )
     output = []
     for mapping in result.mappings():
         row = dict(mapping)
@@ -395,7 +429,38 @@ async def run_plan(
                 row["month"] = f"{year:04d}-{int(row['month']):02d}"
         output.append(row)
 
+    limit = app_config.sql.max_result_rows
+    if len(output) > limit:
+        output = output[:limit]
+        proof["truncated"] = True
     return output, proof
+
+
+def governance_error_outcome(error: Exception) -> dict:
+    failure = classify_exception(error, stage=SqlStage.EXECUTE)
+    errors = {
+        SqlCategory.SECURITY: ("sql_security_rejected", "该查询包含不允许的操作，已拒绝执行。"),
+        SqlCategory.SCHEMA: ("sql_schema_error", "查询引用的表或字段不存在。"),
+        SqlCategory.JOIN: ("sql_join_error", "查询的关联关系不符合数仓规则。"),
+        SqlCategory.GRAIN: ("sql_grain_error", "查询聚合粒度不符合要求，可能造成重复计算。"),
+        SqlCategory.METRIC: ("sql_metric_error", "查询未按约定的指标口径计算。"),
+        SqlCategory.PLAN: ("sql_plan_mismatch", "查询与已确认的查询计划不一致。"),
+        SqlCategory.PERFORMANCE: ("sql_performance_limit", "查询预计成本或范围过大。"),
+        SqlCategory.PERMISSION: ("sql_permission_denied", "当前数据库账号无权执行该查询。"),
+        SqlCategory.RESOURCE: ("sql_resource_limit", "查询超过执行资源限制。"),
+        SqlCategory.CONNECTION: ("warehouse_unavailable", "数仓暂不可用，请稍后重试。"),
+        SqlCategory.SYNTAX: ("sql_syntax_error", "生成的 SQL 语法不正确。"),
+    }
+    code, message = errors.get(
+        failure.category,
+        ("sql_validation_failed", "该查询未通过 SQL 校验。"),
+    )
+    return {
+        "status": "error",
+        "error_code": code,
+        "message": message,
+        "sql_failure": failure.model_dump(mode="json"),
+    }
 
 
 async def execute_node(state: TurnState, runtime: Runtime[TurnRuntime]):
@@ -406,11 +471,13 @@ async def execute_node(state: TurnState, runtime: Runtime[TurnRuntime]):
         if isinstance(cause, DBAPIError):
             return query_error(state, cause)
         if isinstance(cause, InvalidExploration):
+            return {"outcome": governance_error_outcome(cause)}
+        if isinstance(cause, TimeoutError):
             return {
                 "outcome": {
                     "status": "error",
-                    "error_code": "invalid_exploration_sql",
-                    "message": "生成的分析查询未通过校验。请缩小问题范围。",
+                    "error_code": "query_timeout",
+                    "message": "本轮查询超时，请缩小查询范围后重试。",
                 }
             }
         return {
@@ -448,16 +515,30 @@ def query_error(state: TurnState, error: DBAPIError):
             }
         }
     unavailable = code in (1040, 1042, 1045, 2002, 2003, 2006, 2013)
+    failure = classify_exception(error, stage=SqlStage.EXECUTE)
     logger.warning("Query engine failed code={} route={}", code, state.get("route"))
+    if unavailable:
+        error_code, message = "warehouse_unavailable", "数仓暂不可用，请稍后重试。"
+    else:
+        error_code, message = {
+            SqlCategory.PERMISSION: ("sql_permission_denied", "当前数据库账号无权执行该查询。"),
+            SqlCategory.RESOURCE: ("sql_resource_limit", "查询超过执行资源限制。"),
+            SqlCategory.SCHEMA: ("sql_schema_error", "查询引用的表或字段不存在。"),
+            SqlCategory.GRAIN: ("sql_grain_error", "查询聚合粒度不符合要求。"),
+            SqlCategory.METRIC: ("sql_metric_error", "查询未按约定的指标口径计算。"),
+            SqlCategory.PLAN: ("sql_plan_mismatch", "查询与已确认的查询计划不一致。"),
+            SqlCategory.SYNTAX: ("sql_syntax_error", "生成的 SQL 语法不正确。"),
+            SqlCategory.SECURITY: ("sql_security_rejected", "该查询包含不允许的操作，已拒绝执行。"),
+        }.get(
+            failure.category,
+            ("warehouse_query_failed", "数仓查询执行失败，请检查查询条件或数据状态。"),
+        )
     return {
         "outcome": {
             "status": "error",
-            "error_code": "warehouse_unavailable"
-            if unavailable
-            else "warehouse_query_failed",
-            "message": "数仓暂不可用，请稍后重试。"
-            if unavailable
-            else "数仓查询执行失败，请检查查询条件或数据状态。",
+            "error_code": error_code,
+            "message": message,
+            "sql_failure": failure.model_dump(mode="json"),
         }
     }
 
