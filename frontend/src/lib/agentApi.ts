@@ -51,6 +51,27 @@ export async function getConversation(id: string, signal?: AbortSignal): Promise
   return response.json();
 }
 
+export async function submitFeedback(
+  conversationId: string,
+  turnId: string,
+  payload: {
+    verdict: "correct" | "incorrect" | "unsure";
+    reasons: string[];
+    comment: string;
+    client_request_id: string;
+  },
+) {
+  const response = await request(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/feedback`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  return response.json();
+}
+
 export function streamTurn(conversation: Pick<Conversation, "id" | "revision">, query: string, requestId: string, options: QueryOptions) {
   return streamEvents(`/api/conversations/${encodeURIComponent(conversation.id)}/turns`, {
     query,

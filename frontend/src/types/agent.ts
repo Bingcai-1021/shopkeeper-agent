@@ -125,6 +125,7 @@ export type StepState = {
 export type ChatMessage = {
   id: string;
   role: "user" | "assistant";
+  turnId?: string;
   content: string;
   createdAt: number;
   status?: "streaming" | "done" | "error";

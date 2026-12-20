@@ -15,14 +15,21 @@ from starlette.responses import StreamingResponse
 
 from app.agent.context_manager import ContextManager
 from app.agent.conversation_graph import Resolver, conversation_graph, interpret_query
+from app.agent.feedback import FeedbackSubmission
 from app.api.dependencies import get_dw_session, get_query_service
 from app.clients.mysql_client_manager import meta_mysql_client_manager
+from app.core.context import request_id_ctx_var
 from app.core.log import logger
 from app.repositories.mysql.meta.conversation_repository import (
     ConversationConflict,
     ConversationNotFound,
     ConversationRepository,
 )
+from app.repositories.mysql.meta.feedback_repository import (
+    FeedbackConflict,
+    FeedbackRepository,
+)
+from app.services.feedback_service import FeedbackService
 from app.services.query_service import QueryService
 
 conversation_router = APIRouter(prefix="/api/conversations")
@@ -39,6 +46,10 @@ class TurnRequest(BaseModel):
 
 def get_conversation_repository() -> ConversationRepository:
     return ConversationRepository(meta_mysql_client_manager.session_factory)
+
+
+def get_feedback_repository() -> FeedbackRepository:
+    return FeedbackRepository(meta_mysql_client_manager.session_factory)
 
 
 def get_turn_resolver() -> Resolver:
@@ -194,6 +205,7 @@ async def submit_turn(
                     outcome["route"] = route_decision.model_dump(mode="json")
 
             outcome = outcome or {"status": "error", "message": "本轮没有返回结果。"}
+            outcome.setdefault("trace_id", str(request_id_ctx_var.get()))
             topic_id = claimed.topic_id
             new_topic = delta is not None and (
                 delta.intent == "new_topic" or delta.start_new
@@ -228,3 +240,48 @@ async def submit_turn(
         )
 
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@conversation_router.post("/{conversation_id}/turns/{turn_id}/feedback")
+async def submit_feedback(
+    conversation_id: UUID,
+    turn_id: str,
+    payload: FeedbackSubmission,
+    request: Request,
+    repository: Repository,
+    feedback_repository: Annotated[
+        FeedbackRepository, Depends(get_feedback_repository)
+    ],
+):
+    owner = owner_for(request.cookies.get(OWNER_COOKIE))
+    try:
+        record = await FeedbackService(repository, feedback_repository).submit(
+            owner=owner,
+            conversation_id=str(conversation_id),
+            turn_id=turn_id,
+            submission=payload,
+        )
+    except ConversationNotFound as error:
+        raise HTTPException(status_code=404, detail="会话或轮次不存在。") from error
+    except FeedbackConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return record.as_user_dict()
+
+
+@conversation_router.get("/{conversation_id}/turns/{turn_id}/feedback")
+async def get_feedback(
+    conversation_id: UUID,
+    turn_id: str,
+    request: Request,
+    repository: Repository,
+    feedback_repository: Annotated[
+        FeedbackRepository, Depends(get_feedback_repository)
+    ],
+):
+    owner = owner_for(request.cookies.get(OWNER_COOKIE))
+    try:
+        await repository.turn(str(conversation_id), owner, turn_id)
+    except ConversationNotFound as error:
+        raise HTTPException(status_code=404, detail="会话或轮次不存在。") from error
+    record = await feedback_repository.get_for_turn(owner, turn_id)
+    return record.as_user_dict() if record else None

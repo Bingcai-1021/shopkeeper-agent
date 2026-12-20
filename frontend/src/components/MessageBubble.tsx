@@ -2,11 +2,12 @@
  * 聊天消息气泡组件
  * 组合展示用户问题、智能体回复、执行流程和结果表格
  */
-import { Bot, Copy, UserRound } from "lucide-react";
+import { useState } from "react";
+import { Bot, Copy, ThumbsDown, ThumbsUp, UserRound, X } from "lucide-react";
 import { ResultTable, dimensionLabels, metricLabel } from "./ResultTable";
 import { StepRail } from "./StepRail";
 import { TrendChart } from "./TrendChart";
-import { exportDownloadUrl } from "../lib/agentApi";
+import { exportDownloadUrl, submitFeedback } from "../lib/agentApi";
 import { cn, formatTime, toClipboardText } from "../lib/format";
 import type { ChatMessage, DateRange, QueryContext, QuerySort } from "../types/agent";
 
@@ -52,6 +53,18 @@ const sortLabels: Record<QuerySort["by"], string> = {
   change: "变化量",
   pct: "变化率",
 };
+
+const feedbackCategories = [
+  ["intent", "意图理解"],
+  ["context", "上下文继承"],
+  ["routing", "查询路径"],
+  ["rag_retrieval", "资料检索"],
+  ["sql_generation", "SQL 生成"],
+  ["metric", "指标口径"],
+  ["sql_execution", "执行错误"],
+  ["presentation", "结果展示"],
+  ["other", "其他"],
+] as const;
 
 function formatPeriod(period: DateRange) {
   return `${period.start} 至 ${period.end}（不含结束日）`;
@@ -118,8 +131,20 @@ function QueryConditions({ context, changed, pending }: {
   );
 }
 
-export function MessageBubble({ message }: { message: ChatMessage }) {
+export function MessageBubble({
+  message,
+  conversationId,
+}: {
+  message: ChatMessage;
+  conversationId?: string | null;
+}) {
   const isUser = message.role === "user";
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackVerdict, setFeedbackVerdict] = useState<"correct" | "incorrect">("incorrect");
+  const [feedbackReasons, setFeedbackReasons] = useState<string[]>([]);
+  const [feedbackComment, setFeedbackComment] = useState("");
+  const [feedbackStatus, setFeedbackStatus] = useState<"idle" | "sending" | "done" | "error">("idle");
+  const [feedbackError, setFeedbackError] = useState("");
   const actualComparison = message.comparisonPeriod ?? message.comparisonCoverage?.effective_period;
   const requestedComparison = message.comparisonCoverage?.requested_period;
   const actualQuery = message.timeCoverage?.effective_period ?? (actualComparison && message.context?.period);
@@ -131,6 +156,34 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
   const copy = async () => {
     const text = message.result ? toClipboardText(message.result) : message.content;
     await navigator.clipboard.writeText(text);
+  };
+
+  const openFeedback = (verdict: "correct" | "incorrect") => {
+    setFeedbackVerdict(verdict);
+    setFeedbackReasons([]);
+    setFeedbackComment("");
+    setFeedbackError("");
+    setFeedbackStatus("idle");
+    setFeedbackOpen(true);
+  };
+
+  const sendFeedback = async () => {
+    if (!conversationId || !message.turnId) return;
+    setFeedbackStatus("sending");
+    setFeedbackError("");
+    try {
+      await submitFeedback(conversationId, message.turnId, {
+        verdict: feedbackVerdict,
+        reasons: feedbackVerdict === "incorrect" ? feedbackReasons : [],
+        comment: feedbackComment.trim(),
+        client_request_id: crypto.randomUUID(),
+      });
+      setFeedbackStatus("done");
+      setFeedbackOpen(false);
+    } catch (error) {
+      setFeedbackStatus("error");
+      setFeedbackError(error instanceof Error ? error.message : "反馈提交失败。");
+    }
   };
 
   return (
@@ -207,6 +260,96 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
           )}
           {!isUser && message.result !== undefined && <ResultTable data={message.result} />}
           {message.resultId && <p className="mt-2 break-all text-xs text-ink/55">结果编号 {message.resultId}</p>}
+
+          {!isUser && conversationId && message.turnId && message.status !== "streaming" && (
+            <div className="mt-3 border-t border-ink/10 pt-3">
+              {feedbackStatus === "done" ? (
+                <p className="text-xs text-moss">感谢反馈，我们会用独立查询核验这条结果。</p>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2 text-xs text-ink/55">
+                    <span>这条结果是否符合预期？</span>
+                    <button
+                      type="button"
+                      onClick={() => openFeedback("correct")}
+                      className="inline-flex items-center gap-1 rounded border border-moss/30 px-2 py-1 text-moss transition hover:bg-moss/10"
+                    >
+                      <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" /> 正确
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openFeedback("incorrect")}
+                      className="inline-flex items-center gap-1 rounded border border-tomato/30 px-2 py-1 text-tomato transition hover:bg-tomato/10"
+                    >
+                      <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" /> 有误
+                    </button>
+                  </div>
+                  {feedbackOpen && (
+                    <div className="mt-3 rounded border border-ink/10 bg-parchment/70 p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-medium">
+                          {feedbackVerdict === "correct" ? "记录正确结果" : "说明问题"}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setFeedbackOpen(false)}
+                          className="rounded p-1 text-ink/45 hover:bg-ink/5"
+                          aria-label="关闭反馈"
+                        >
+                          <X className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                      {feedbackVerdict === "incorrect" && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {feedbackCategories.map(([value, label]) => {
+                            const selected = feedbackReasons.includes(value);
+                            return (
+                              <button
+                                key={value}
+                                type="button"
+                                onClick={() => setFeedbackReasons((current) => selected
+                                  ? current.filter((item) => item !== value)
+                                  : [...current, value])}
+                                className={cn(
+                                  "rounded border px-2 py-1 text-xs transition",
+                                  selected
+                                    ? "border-ink bg-ink text-parchment"
+                                    : "border-ink/15 text-ink/65 hover:border-ink/35",
+                                )}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <textarea
+                        value={feedbackComment}
+                        onChange={(event) => setFeedbackComment(event.target.value)}
+                        rows={2}
+                        placeholder="可选：期望的查询条件、时间范围或正确结果摘要"
+                        className="mt-2 w-full resize-y rounded border border-ink/15 bg-white/70 px-2.5 py-2 text-sm outline-none focus:border-moss/60"
+                      />
+                      {feedbackError && <p className="mt-2 text-xs text-tomato">{feedbackError}</p>}
+                      <button
+                        type="button"
+                        disabled={
+                          feedbackStatus === "sending"
+                          || (feedbackVerdict === "incorrect"
+                            && !feedbackReasons.length
+                            && !feedbackComment.trim())
+                        }
+                        onClick={sendFeedback}
+                        className="mt-2 rounded bg-ink px-3 py-1.5 text-xs font-semibold text-parchment transition hover:bg-soot disabled:opacity-40"
+                      >
+                        {feedbackStatus === "sending" ? "提交中..." : "提交反馈"}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           <div
             className={cn(

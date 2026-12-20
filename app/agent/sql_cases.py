@@ -174,6 +174,22 @@ def is_evaluation_duplicate(question: str, family: str | None = None) -> bool:
     )
 
 
+def assert_case_fixture_isolation(cases) -> None:
+    """Guard the reverse direction: fixtures must not overlap train examples."""
+    conflicts = [
+        case.id
+        for case in cases
+        if case.status == "verified"
+        and case.split == "train"
+        and is_evaluation_duplicate(case.question, case.family)
+    ]
+    if conflicts:
+        raise ValueError(
+            "SQL 知识库训练案例与评测集重合，请先隔离问题家族："
+            + ", ".join(str(case_id) for case_id in conflicts)
+        )
+
+
 def _schema() -> dict:
     return {
         **{

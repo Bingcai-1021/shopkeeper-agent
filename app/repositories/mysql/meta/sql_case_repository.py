@@ -278,6 +278,16 @@ class SQLCaseRepository:
             expected_revision=expected_revision,
         )
 
+    async def list_train(self) -> list[SQLCase]:
+        """All train examples, used by the evaluation/fixture leakage guard."""
+        async with self.sessions() as session:
+            rows = await session.scalars(
+                select(SQLCaseRecord)
+                .where(SQLCaseRecord.split == "train")
+                .order_by(SQLCaseRecord.updated_at.desc(), SQLCaseRecord.id)
+            )
+            return [SQLCase.model_validate(row.record) for row in rows]
+
     async def list_verified(
         self, fingerprint: str, *, case_ids=None, limit: int | None = None
     ) -> list[SQLCase]:

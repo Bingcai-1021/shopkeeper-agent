@@ -166,6 +166,29 @@ class ConversationRepository:
             raise ConversationNotFound
         return conversation
 
+    async def turn(
+        self, conversation_id: str, owner: str, turn_id: str
+    ) -> dict:
+        """Return one owned completed turn for feedback snapshot construction."""
+        async with self.sessions() as session:
+            await self._get(session, conversation_id, owner)
+            turn = await session.get(ConversationTurn, turn_id)
+            if (
+                turn is None
+                or turn.conversation_id != conversation_id
+                or turn.outcome is None
+            ):
+                raise ConversationNotFound
+            return {
+                "id": turn.id,
+                "conversation_id": turn.conversation_id,
+                "query": turn.query,
+                "outcome": turn.outcome,
+                "request_id": turn.request_id,
+                "position": turn.position,
+                "created_at": turn.created_at.replace(tzinfo=UTC),
+            }
+
     async def history(self, conversation_id: str, owner: str) -> dict:
         async with self.sessions() as session:
             conversation = await self._get(session, conversation_id, owner)

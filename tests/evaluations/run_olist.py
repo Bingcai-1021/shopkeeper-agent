@@ -15,6 +15,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from dotenv import load_dotenv
+from eval_manifest import build_manifest
 from httpx import ASGITransport, AsyncClient
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.tracers.context import register_configure_hook
@@ -112,11 +113,12 @@ def last_event(response):
 
 
 class Evaluation:
-    def __init__(self, app, sessions, jobs, output):
+    def __init__(self, app, sessions, jobs, output, manifest=None):
         self.app = app
         self.sessions = sessions
         self.slots = asyncio.Semaphore(jobs)
         self.output = output
+        self.manifest = manifest
         self.records = []
 
     def client(self, **kwargs):
@@ -171,6 +173,11 @@ class Evaluation:
                         and item.get("status") == "running"
                         for item in events
                     )
+                    trace["sql_repair_runs"] = sum(
+                        item.get("step") == "定向修复SQL"
+                        and item.get("status") == "running"
+                        for item in events
+                    )
                     checks, reasons = await self.assess(spec, outcome, trace, previous)
                     result = classify(spec, outcome, reasons)
                     previous.append(outcome)
@@ -181,9 +188,13 @@ class Evaluation:
                 self.records.append(
                     {
                         "group": str(group["id"]),
+                        "family": group.get("family"),
+                        "split": group.get("split"),
+                        "source_feedback_id": group.get("source_feedback_id"),
                         "repetition": repetition,
                         "turn": number,
                         "question": spec["ask"],
+                        "expect": spec.get("expect", {}),
                         "classification": result,
                         "executed": True,
                         "metrics": trace,
@@ -587,28 +598,73 @@ class Evaluation:
             "reference",
             "engine",
             "action",
+            "tools",
         ):
             scores = [row["checks"][key] for row in executed if key in row["checks"]]
             accuracy[key] = {"passed": sum(scores), "tested": len(scores)}
+        route_keys = ("route", "route_target", "engine", "action", "tools")
+        route_rows = [
+            row
+            for row in executed
+            if any(key in row["checks"] for key in route_keys)
+        ]
+        route_passed = sum(
+            all(row["checks"].get(key, True) for key in route_keys)
+            for row in route_rows
+        )
+        expected_sql_rows = [
+            row
+            for row in executed
+            if row.get("expect", {}).get("sql") is True
+        ]
+        sql_success = sum(
+            (row.get("outcome") or {}).get("status") in ("ok", "empty")
+            for row in expected_sql_rows
+        )
+
+        def repair_attempts(row):
+            trace = (row.get("outcome") or {}).get("sql_trace") or {}
+            repair = trace.get("repair") or {}
+            return max(
+                int(repair.get("attempts") or 0),
+                int(row.get("metrics", {}).get("sql_repair_runs") or 0),
+            )
+
+        repair_rows = [
+            row for row in executed if repair_attempts(row) > 0
+        ]
+        repair_success = sum(
+            row["classification"] == "PASS" for row in repair_rows
+        )
+        feedback_rows = [
+            row for row in executed if row.get("source_feedback_id")
+        ]
+        sorted_tokens = sorted(measured)
         conversations = {}
         for row in executed:
             key = (row["group"], row["repetition"])
             conversations.setdefault(key, []).append(row["classification"])
+        successful_conversations = sum(
+            all(item == "PASS" for item in statuses)
+            for statuses in conversations.values()
+        )
         summary = {
             "groups": len({row["group"] for row in records}),
             "executed_turns": len(executed),
             "classified": classified,
             "accuracy": accuracy,
-            "successful_conversations": sum(
-                all(item == "PASS" for item in statuses)
-                for statuses in conversations.values()
-            ),
+            "successful_conversations": successful_conversations,
             "tested_conversations": len(conversations),
             "mean_ms": round(statistics.mean(latencies)) if latencies else None,
             "p95_ms": latencies[math.ceil(len(latencies) * 0.95) - 1]
             if latencies
             else None,
             "mean_tokens": round(statistics.mean(measured), 1) if measured else None,
+            "p95_tokens": sorted_tokens[
+                math.ceil(len(sorted_tokens) * 0.95) - 1
+            ]
+            if sorted_tokens
+            else None,
             "turns_with_tokens": len(measured),
             "measured_sql_executions": sum(
                 row["metrics"].get("sql_count", 0) for row in executed
@@ -616,11 +672,44 @@ class Evaluation:
             "measured_retries": sum(
                 row["metrics"].get("retries", 0) for row in executed
             ),
+            "metrics": {
+                "intent_accuracy": accuracy["intent"],
+                "route_tool_accuracy": {
+                    "passed": route_passed,
+                    "tested": len(route_rows),
+                },
+                "condition_accuracy": accuracy["context"],
+                "sql_execution_success": {
+                    "passed": sql_success,
+                    "tested": len(expected_sql_rows),
+                },
+                "result_accuracy": accuracy["reference"],
+                "self_repair_success": {
+                    "passed": repair_success,
+                    "tested": len(repair_rows),
+                },
+                "task_completion": {
+                    "passed": successful_conversations,
+                    "tested": len(conversations),
+                },
+                "feedback_cases": {
+                    "passed": sum(
+                        row["classification"] == "PASS" for row in feedback_rows
+                    ),
+                    "tested": len(feedback_rows),
+                },
+            },
         }
         self.output.parent.mkdir(parents=True, exist_ok=True)
         self.output.write_text(
             json.dumps(
-                {"summary": summary, "turns": records}, ensure_ascii=False, indent=2
+                {
+                    "manifest": self.manifest,
+                    "summary": summary,
+                    "turns": records,
+                },
+                ensure_ascii=False,
+                indent=2,
             ),
             encoding="utf-8",
         )
@@ -631,8 +720,19 @@ async def run(args):
     sys.path.insert(0, str(args.source.resolve()))
     from app.agent.conversation_graph import interpret_query
     from app.api.dependencies import get_dw_session
+    try:
+        from app.agent.sql_cases import (
+            assert_case_fixture_isolation,
+            current_sql_case_fingerprint,
+        )
+    except ImportError:
+        current_sql_case_fingerprint = None
+        assert_case_fixture_isolation = None
     from app.api.routers.conversation_router import get_turn_resolver
-    from app.clients.mysql_client_manager import dw_mysql_client_manager
+    from app.clients.mysql_client_manager import (
+        dw_mysql_client_manager,
+        meta_mysql_client_manager,
+    )
     from app.conf.app_config import app_config
     from main import app
 
@@ -672,7 +772,36 @@ async def run(args):
                         yield session
 
                 app.dependency_overrides[get_dw_session] = isolated_session
-            suite = Evaluation(app, sessions, args.jobs, args.output)
+            manifest = build_manifest(
+                fixture=args.fixture,
+                source=args.source,
+                app_config=app_config,
+                sql_case_fingerprint=(
+                    current_sql_case_fingerprint()
+                    if current_sql_case_fingerprint is not None
+                    else "unavailable"
+                ),
+                jobs=args.jobs,
+            )
+            if assert_case_fixture_isolation is not None:
+                try:
+                    from app.repositories.mysql.meta.sql_case_repository import (
+                        SQLCaseRepository,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    cases = await SQLCaseRepository(
+                        meta_mysql_client_manager.session_factory
+                    ).list_train()
+                    assert_case_fixture_isolation(cases)
+            suite = Evaluation(
+                app,
+                sessions,
+                args.jobs,
+                args.output,
+                manifest=manifest,
+            )
             if args.recheck:
                 await recheck(suite, groups, args.recheck)
                 return

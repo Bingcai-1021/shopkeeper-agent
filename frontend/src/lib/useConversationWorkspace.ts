@@ -32,12 +32,13 @@ function makeId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
-function showOutcome(message: ChatMessage, outcome: TurnOutcome): ChatMessage {
+function showOutcome(message: ChatMessage, outcome: TurnOutcome, turnId?: string): ChatMessage {
   const showExecutedRanges = outcome.status === "ok" || outcome.status === "empty"
     || (outcome.status === "notice" && Boolean(outcome.chart));
   const showContext = showExecutedRanges || outcome.status === "clarification";
   return {
     ...message,
+    turnId: turnId ?? message.turnId,
     status: outcome.status === "error" || outcome.status === "interrupted" ? "error" : "done",
     content: outcome.message,
     context: showContext ? outcome.context : undefined,
@@ -59,8 +60,9 @@ function historyMessages(conversation: Conversation): ChatMessage[] {
     return [
       { id: `${turn.id}-user`, role: "user", content: turn.query, createdAt },
       showOutcome(
-        { id: `${turn.id}-assistant`, role: "assistant", content: "", createdAt },
+        { id: `${turn.id}-assistant`, role: "assistant", content: "", createdAt, turnId: turn.id },
         turn.outcome,
+        turn.id,
       ),
     ];
   });
@@ -72,7 +74,7 @@ function applyEvent(view: ConversationView, messageId: string, event: AgentEvent
     revision: event.type === "turn_result" ? event.revision : view.revision,
     messages: view.messages.map((message) => {
       if (message.id !== messageId) return message;
-      if (event.type === "turn_result") return showOutcome(message, event.outcome);
+      if (event.type === "turn_result") return showOutcome(message, event.outcome, event.turn_id);
       if (event.type === "error") return { ...message, status: "error", content: event.message };
       return {
         ...message,

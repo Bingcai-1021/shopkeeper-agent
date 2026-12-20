@@ -160,7 +160,9 @@ export default function App() {
               <EmptyState examples={examples} onUseExample={setDraft} />
             ) : (
               <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 lg:px-8">
-                {view.messages.map((message) => <MessageBubble key={message.id} message={message} />)}
+                {view.messages.map((message) => (
+                  <MessageBubble key={message.id} message={message} conversationId={activeId} />
+                ))}
               </div>
             )}
           </div>

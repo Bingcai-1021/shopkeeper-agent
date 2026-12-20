@@ -9,6 +9,7 @@ from statistics import mean
 from time import perf_counter
 from types import SimpleNamespace
 
+from eval_manifest import build_manifest
 from rag_metrics import average_scores
 from run_olist import CALLBACK, TRACE, Usage
 from yaml import safe_load
@@ -23,10 +24,12 @@ async def run(args):
     from app.agent.nodes.recall_column import recall_column
     from app.agent.nodes.recall_metric import recall_metric
     from app.agent.nodes.recall_value import recall_value
+    from app.agent.sql_cases import current_sql_case_fingerprint
     from app.clients.embedding_client_manager import embedding_client_manager
     from app.clients.es_client_manager import es_client_manager
     from app.clients.mysql_client_manager import meta_mysql_client_manager
     from app.clients.qdrant_client_manager import qdrant_client_manager
+    from app.conf.app_config import app_config
     from app.repositories.es.metadata_es_repository import MetadataESRepository
     from app.repositories.es.value_es_repository import ValueESRepository
     from app.repositories.mysql.meta.meta_mysql_repository import MetaMySQLRepository
@@ -52,7 +55,16 @@ async def run(args):
     }
     runtime = SimpleNamespace(context=context, stream_writer=lambda _: None)
     fixture = safe_load(args.fixture.read_text(encoding="utf-8"))["queries"]
-    report = {}
+    report = {
+        "manifest": build_manifest(
+            fixture=args.fixture,
+            source=ROOT,
+            app_config=app_config,
+            sql_case_fingerprint=current_sql_case_fingerprint(),
+            jobs=1,
+        ),
+        "modes": {},
+    }
     try:
         for mode in args.modes.split(","):
             records = []
@@ -114,7 +126,7 @@ async def run(args):
                 print(mode, row["id"], row["status"], flush=True)
             measured = [record for record in records if record["status"] == "PASS"]
             latencies = sorted(record["duration_ms"] for record in measured)
-            report[mode] = {
+            report["modes"][mode] = {
                 "records": records,
                 "metrics": {
                     kind: {
