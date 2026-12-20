@@ -125,6 +125,7 @@ class SqlGovernanceStaticTests(TestCase):
             (ProgrammingError(None, None, Exception(1064, "syntax")), SqlCategory.SYNTAX),
             (ProgrammingError(None, None, Exception(1054, "column")), SqlCategory.SCHEMA),
             (ProgrammingError(None, None, Exception(1142, "denied")), SqlCategory.PERMISSION),
+            (OperationalError(None, None, Exception(1345, "EXPLAIN/SHOW denied")), SqlCategory.PERMISSION),
             (OperationalError(None, None, Exception(2006, "lost")), SqlCategory.CONNECTION),
             (ProgrammingError(None, None, Exception(3024, "timeout")), SqlCategory.RESOURCE),
         )

@@ -36,7 +36,7 @@
    uv run fastapi dev main.py
    ```
 
-前端按主 README 启动。Olist 使用 `meta_olist`、两套带 `olist_` 前缀的 Qdrant 集合及 `olist_value_index`，应用账号对 `dw_olist` 拥有 SELECT 权限。
+前端按主 README 启动。Olist 使用 `meta_olist`、两套带 `olist_` 前缀的 Qdrant 集合及 `olist_value_index`，应用账号对 `dw_olist` 拥有 SELECT 和 SHOW VIEW 权限，以读取业务数据并通过 EXPLAIN 预检视图查询。已有数据库若出现 MySQL 1345 错误，请使用管理员账号执行 `GRANT SHOW VIEW ON dw_olist.* TO 'baicai1021'@'%';`，然后重新查询。
 
 ## 表粒度
 
